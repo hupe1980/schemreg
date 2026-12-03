@@ -782,7 +782,7 @@ impl<C: GlueSchemaRegistryClient> AnySchemaCache for CachedGlueSchemaRegistry<C>
         Box::pin(async move {
             Self::warm_cache(self, ids.iter().copied())
                 .await
-                .map_err(|e| SchemaRegError::invalid_state(e.to_string()))
+                .map_err(|e| SchemaRegError::representative(e.failures))
         })
     }
 }

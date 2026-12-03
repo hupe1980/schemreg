@@ -7,7 +7,7 @@
 
 #![cfg(feature = "apicurio")]
 
-use schemreg::apicurio::ApicurioSchemaRegistry;
+use schemreg::apicurio::{ApicurioIdKind, ApicurioSchemaRegistry};
 use schemreg::{CompatibilityLevel, SchemaId, SchemaRegistryClient, SchemaType, SchemaVersion};
 use wiremock::matchers::{body_string, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -22,6 +22,14 @@ fn client(server: &MockServer) -> ApicurioSchemaRegistry {
         .expect("client builds")
 }
 
+fn global_id_client(server: &MockServer) -> ApicurioSchemaRegistry {
+    ApicurioSchemaRegistry::builder()
+        .url(server.uri())
+        .id_kind(ApicurioIdKind::GlobalId)
+        .build()
+        .expect("client builds")
+}
+
 fn json(body: serde_json::Value) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .set_body_json(body)
@@ -30,10 +38,59 @@ fn json(body: serde_json::Value) -> ResponseTemplate {
 
 // ── get_schema_by_id ──────────────────────────────────────────────────────
 
-/// `/ids/globalIds/{id}` is the only route that still reports the artifact type
-/// in a header, and only when asked — so the query parameter must be sent.
+/// Apicurio 3 serdes frame records with the `contentId`, so that is what a
+/// wire ID means by default. `/ids/contentIds/{id}` reports no artifact type;
+/// a version search by content ID does.
 #[tokio::test]
-async fn get_schema_by_id_asks_for_the_artifact_type_header() {
+async fn get_schema_by_id_resolves_a_content_id_by_default() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{V3}/search/versions")))
+        .and(query_param("contentId", "7"))
+        .respond_with(json(serde_json::json!({
+            "count": 1,
+            "versions": [{ "globalId": 70, "contentId": 7, "artifactType": "JSON" }],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{V3}/ids/contentIds/7")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"type":"string"}"#))
+        .mount(&server)
+        .await;
+
+    let schema = client(&server)
+        .get_schema_by_id(SchemaId::from(7u32))
+        .await
+        .expect("lookup succeeds");
+
+    assert_eq!(schema.id, Some(SchemaId::from(7u32)));
+    assert_eq!(schema.schema_type, SchemaType::Json);
+    assert_eq!(&*schema.schema, r#"{"type":"string"}"#);
+    assert_eq!(schema.guid, None);
+}
+
+/// A content ID no version holds is "not found", not a guess.
+#[tokio::test]
+async fn an_unknown_content_id_is_not_found() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{V3}/search/versions")))
+        .respond_with(json(serde_json::json!({ "count": 0, "versions": [] })))
+        .mount(&server)
+        .await;
+
+    let err = client(&server)
+        .get_schema_by_id(SchemaId::from(7u32))
+        .await
+        .expect_err("no such content");
+    assert!(err.is_not_found(), "{err}");
+}
+
+/// With `GlobalId`, `/ids/globalIds/{id}` is used; it reports the artifact type
+/// in a header, and only when asked.
+#[tokio::test]
+async fn get_schema_by_id_with_global_ids_asks_for_the_artifact_type_header() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("{V3}/ids/globalIds/7")))
@@ -46,7 +103,7 @@ async fn get_schema_by_id_asks_for_the_artifact_type_header() {
         .mount(&server)
         .await;
 
-    let schema = client(&server)
+    let schema = global_id_client(&server)
         .get_schema_by_id(SchemaId::from(7u32))
         .await
         .expect("lookup succeeds");
@@ -54,7 +111,6 @@ async fn get_schema_by_id_asks_for_the_artifact_type_header() {
     assert_eq!(schema.id, Some(SchemaId::from(7u32)));
     assert_eq!(schema.schema_type, SchemaType::Avro);
     assert_eq!(&*schema.schema, AVRO);
-    // Apicurio's native API has no GUID concept — nothing may be invented.
     assert_eq!(schema.guid, None);
 }
 
@@ -72,7 +128,7 @@ async fn dereferencing_is_off_by_default_and_opt_in_per_client() {
     // The default client sends no `references` parameter, so the mock above
     // does not match and the request 404s.
     assert!(
-        client(&server)
+        global_id_client(&server)
             .get_schema_by_id(SchemaId::from(7u32))
             .await
             .is_err(),
@@ -81,6 +137,7 @@ async fn dereferencing_is_off_by_default_and_opt_in_per_client() {
 
     let dereferencing = ApicurioSchemaRegistry::builder()
         .url(server.uri())
+        .id_kind(ApicurioIdKind::GlobalId)
         .dereference_references(true)
         .build()
         .expect("client builds");
@@ -94,11 +151,10 @@ async fn dereferencing_is_off_by_default_and_opt_in_per_client() {
 
 // ── get_latest_schema / get_schema_by_version ─────────────────────────────
 
-/// Registry v3 removed the identity headers from content responses, so identity
-/// comes from version metadata and content from the sibling route. Both are
-/// pinned here, including the `branch=latest` expression.
+/// Identity comes from version metadata; the text is then read from *that*
+/// version by its global ID, never from a second `branch=latest`.
 #[tokio::test]
-async fn get_latest_schema_reads_metadata_then_content() {
+async fn get_latest_schema_reads_metadata_then_that_versions_content() {
     let server = MockServer::start().await;
     let base = format!("{V3}/groups/default/artifacts/orders-value/versions/branch=latest");
 
@@ -106,6 +162,7 @@ async fn get_latest_schema_reads_metadata_then_content() {
         .and(path(base.clone()))
         .respond_with(json(serde_json::json!({
             "globalId": 42,
+            "contentId": 4,
             "version": "3",
             "artifactType": "AVRO",
             "groupId": "default",
@@ -114,8 +171,15 @@ async fn get_latest_schema_reads_metadata_then_content() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("{base}/content")))
+        .and(path(format!("{V3}/ids/globalIds/42")))
         .respond_with(ResponseTemplate::new(200).set_body_string(AVRO))
+        .mount(&server)
+        .await;
+    // A registration landing between the two reads moves `branch=latest`;
+    // a client reading content through the branch would get this text.
+    Mock::given(method("GET"))
+        .and(path(format!("{base}/content")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#""moved""#))
         .mount(&server)
         .await;
 
@@ -124,10 +188,23 @@ async fn get_latest_schema_reads_metadata_then_content() {
         .await
         .expect("lookup succeeds");
 
-    assert_eq!(schema.id, Some(SchemaId::from(42u32)));
+    assert_eq!(
+        schema.id,
+        Some(SchemaId::from(4u32)),
+        "contentId by default"
+    );
     assert_eq!(schema.version, Some(SchemaVersion::new(3)));
     assert_eq!(schema.subject.as_deref(), Some("default/orders-value"));
-    assert_eq!(&*schema.schema, AVRO);
+    assert_eq!(
+        &*schema.schema, AVRO,
+        "the text of the version the ID names"
+    );
+
+    let global = global_id_client(&server)
+        .get_latest_schema("orders-value")
+        .await
+        .expect("lookup succeeds");
+    assert_eq!(global.id, Some(SchemaId::from(42u32)));
 }
 
 /// A negative version means "latest" throughout this crate; Apicurio spells it
@@ -135,16 +212,17 @@ async fn get_latest_schema_reads_metadata_then_content() {
 #[tokio::test]
 async fn a_negative_version_resolves_to_the_latest_branch() {
     let server = MockServer::start().await;
-    let base = format!("{V3}/groups/g/artifacts/a/versions/branch=latest");
     Mock::given(method("GET"))
-        .and(path(base.clone()))
+        .and(path(format!(
+            "{V3}/groups/g/artifacts/a/versions/branch=latest"
+        )))
         .respond_with(json(
-            serde_json::json!({ "globalId": 1, "artifactType": "AVRO" }),
+            serde_json::json!({ "globalId": 1, "contentId": 1, "artifactType": "AVRO" }),
         ))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("{base}/content")))
+        .and(path(format!("{V3}/ids/globalIds/1")))
         .respond_with(ResponseTemplate::new(200).set_body_string(AVRO))
         .mount(&server)
         .await;
@@ -179,7 +257,7 @@ async fn lookup_schema_posts_the_content_to_the_version_search() {
                 "artifactType": "AVRO",
                 "groupId": "default",
                 "artifactId": "orders-value",
-                "contentId": 1,
+                "contentId": 5,
                 "owner": "x",
                 "createdOn": "2026-01-01T00:00:00Z",
                 "state": "ENABLED",
@@ -194,7 +272,7 @@ async fn lookup_schema_posts_the_content_to_the_version_search() {
         .expect("lookup succeeds")
         .expect("the schema is registered");
 
-    assert_eq!(found.id, Some(SchemaId::from(55u32)));
+    assert_eq!(found.id, Some(SchemaId::from(5u32)), "contentId by default");
     assert_eq!(found.version, Some(SchemaVersion::new(2)));
     assert_eq!(&*found.schema, AVRO);
 }
@@ -244,7 +322,7 @@ async fn register_schema_is_idempotent_via_if_exists() {
         .and(path(format!("{V3}/groups/default/artifacts")))
         .and(query_param("ifExists", "FIND_OR_CREATE_VERSION"))
         .respond_with(json(serde_json::json!({
-            "version": { "globalId": 9 },
+            "version": { "globalId": 9, "contentId": 3 },
         })))
         .mount(&server)
         .await;
@@ -253,18 +331,58 @@ async fn register_schema_is_idempotent_via_if_exists() {
         .register_schema("orders-value", AVRO, SchemaType::Avro, &[])
         .await
         .expect("registration succeeds");
+    assert_eq!(id, SchemaId::from(3u32), "contentId by default");
+
+    let id = global_id_client(&server)
+        .register_schema("orders-value", AVRO, SchemaType::Avro, &[])
+        .await
+        .expect("registration succeeds");
     assert_eq!(id, SchemaId::from(9u32));
 }
 
-/// An Apicurio global ID is an `int64`; the Confluent wire format carries a
+/// A rule violation is HTTP 400 `RuleViolationException` on Registry 3.3; the
+/// detail separates an incompatible schema from an invalid one.
+#[tokio::test]
+async fn rule_violations_classify_as_incompatible_or_invalid() {
+    for (detail, incompatible) in [
+        (
+            "Incompatible artifact: orders-value [AVRO], num of incompatible diffs: {1}",
+            true,
+        ),
+        ("Syntax or semantic violation for Avro artifact.", false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{V3}/groups/default/artifacts")))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "detail": detail,
+                "name": "RuleViolationException",
+                "status": 400,
+                "title": detail,
+            })))
+            .mount(&server)
+            .await;
+
+        let err = client(&server)
+            .register_schema("orders-value", AVRO, SchemaType::Avro, &[])
+            .await
+            .expect_err("the rule rejects it");
+        assert_eq!(err.is_incompatible(), incompatible, "{detail}: {err}");
+        assert_eq!(err.is_invalid_schema(), !incompatible, "{detail}: {err}");
+        assert!(!err.is_retryable(), "{err}");
+        assert_eq!(err.status(), Some(400), "{err}");
+    }
+}
+
+/// An Apicurio ID is an `int64`; the Confluent wire format carries a
 /// `u32`. Truncating would produce a valid-looking ID pointing at nothing.
 #[tokio::test]
-async fn an_out_of_range_global_id_is_rejected_rather_than_truncated() {
+async fn an_out_of_range_id_is_rejected_rather_than_truncated() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(format!("{V3}/groups/default/artifacts")))
         .respond_with(json(serde_json::json!({
-            "version": { "globalId": 4_294_967_296i64 },
+            "version": { "globalId": 1, "contentId": 4_294_967_296i64 },
         })))
         .mount(&server)
         .await;
@@ -272,7 +390,7 @@ async fn an_out_of_range_global_id_is_rejected_rather_than_truncated() {
     let err = client(&server)
         .register_schema("orders-value", AVRO, SchemaType::Avro, &[])
         .await
-        .expect_err("an out-of-range global ID must not be truncated");
+        .expect_err("an out-of-range ID must not be truncated");
     assert!(err.is_invalid_state(), "{err}");
 }
 

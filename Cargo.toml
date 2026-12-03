@@ -1,6 +1,6 @@
 [package]
 name        = "schemreg"
-version     = "0.7.0"
+version     = "0.8.0"
 edition     = "2024"
 rust-version = "1.94.1"
 authors     = ["hupe1980"]
@@ -99,7 +99,7 @@ parking_lot  = "0.12"
 uuid         = { version = "1", default-features = false, features = ["std"] }
 
 # avro feature
-apache-avro  = { version = "0.22", default-features = false, optional = true }
+apache-avro  = { version = "0.23", default-features = false, optional = true }
 
 # confluent + avro feature (serde is shared)
 serde        = { version = "1", features = ["derive"], optional = true }
@@ -120,7 +120,7 @@ base64       = { version = "0.23", optional = true }
 aws-config   = { version = "1", optional = true, default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-sdk-glue = { version = "1", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 flate2       = { version = "1", optional = true }
-jsonschema = { version = "0.61", optional = true, default-features = false }
+jsonschema   = { version = "0.64", optional = true, default-features = false }
 
 # protobuf feature
 prost        = { version = "0.14", optional = true, default-features = false, features = ["std"] }

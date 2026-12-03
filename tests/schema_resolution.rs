@@ -102,8 +102,7 @@ mod confluent_encoder {
     use super::*;
     use bytes::Bytes;
     use schemreg::{
-        ConfluentSchemaEncoder, PayloadEncoder, SchemaKey, decode_schema_id_header,
-        decode_wire_format,
+        ConfluentSchemaEncoder, SchemaKey, decode_schema_id_header, decode_wire_format,
     };
 
     fn encoder(
@@ -630,4 +629,129 @@ async fn an_encoder_without_header_support_says_so() {
         .expect_err("the default must not silently drop the header");
     assert!(err.is_not_supported(), "{err}");
     assert!(!err.is_retryable(), "{err}");
+}
+
+// ── UseLatestVersion serialises with the schema it frames ─────────────────
+
+#[cfg(feature = "avro")]
+mod latest_avro {
+    use std::sync::Arc;
+
+    use apache_avro::types::Value;
+    use schemreg::{
+        AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, Result, Schema, SchemaId,
+        SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaResolution, SchemaType,
+        SchemaVersion,
+    };
+
+    const LOCAL: &str = r#"{"type":"record","name":"Order","fields":[
+        {"name":"id","type":"int"},{"name":"qty","type":"int"}]}"#;
+    /// Backward-compatible evolution: a field with a default, added first so
+    /// that framing the local bytes with this ID could never decode.
+    const LATEST: &str = r#"{"type":"record","name":"Order","fields":[
+        {"name":"note","type":"string","default":""},
+        {"name":"id","type":"int"},{"name":"qty","type":"long"}]}"#;
+    /// A latest version the local value cannot be written as.
+    const UNREACHABLE: &str = r#"{"type":"record","name":"Order","fields":[
+        {"name":"id","type":"int"},{"name":"qty","type":"int"},
+        {"name":"sku","type":"string"}]}"#;
+
+    /// Holds one latest version, as ID 2.
+    struct Latest(Arc<Schema>);
+
+    impl Latest {
+        fn new(text: &str) -> Arc<Self> {
+            Arc::new(Self(Arc::new(Schema::new(2u32, SchemaType::Avro, text))))
+        }
+    }
+
+    impl SchemaRegistryClient for Latest {
+        async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
+            assert_eq!(id, SchemaId::new(2));
+            Ok(Arc::clone(&self.0))
+        }
+        async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn register_schema(
+            &self,
+            _: &str,
+            _: &str,
+            _: SchemaType,
+            _: &[SchemaReference],
+        ) -> Result<SchemaId> {
+            Err(SchemaRegError::not_supported(
+                "UseLatestVersion never registers",
+            ))
+        }
+    }
+
+    fn encoder(registry: &Arc<Latest>) -> AvroSchemaEncoder<Arc<Latest>> {
+        AvroSchemaEncoder::builder()
+            .registry(Arc::clone(registry))
+            .schema(LOCAL)
+            .resolution(SchemaResolution::UseLatestVersion)
+            .build()
+            .unwrap()
+    }
+
+    fn local_value() -> Value {
+        Value::Record(vec![
+            ("id".into(), Value::Int(1)),
+            ("qty".into(), Value::Int(3)),
+        ])
+    }
+
+    /// The frame names version 2, so the bytes must be version 2's: a consumer
+    /// decodes the default for the added field and the promoted `long`.
+    #[tokio::test]
+    async fn the_payload_is_written_with_the_latest_schema() {
+        let registry = Latest::new(LATEST);
+        let framed = encoder(&registry)
+            .encode(local_value(), "orders", EncodeTarget::Value)
+            .await
+            .unwrap();
+        assert_eq!(&framed[..5], &[0, 0, 0, 0, 2]);
+
+        let decoded = AvroSchemaDecoder::new(registry)
+            .decode(framed)
+            .await
+            .unwrap();
+        assert_eq!(
+            decoded,
+            Value::Record(vec![
+                ("note".into(), Value::String(String::new())),
+                ("id".into(), Value::Int(1)),
+                ("qty".into(), Value::Long(3)),
+            ])
+        );
+    }
+
+    /// A required field the local schema does not have cannot be filled in:
+    /// the encode fails rather than framing bytes nobody can read.
+    #[tokio::test]
+    async fn a_value_the_latest_schema_cannot_hold_is_an_encode_error() {
+        let registry = Latest::new(UNREACHABLE);
+        let err = encoder(&registry)
+            .encode(local_value(), "orders", EncodeTarget::Value)
+            .await
+            .unwrap_err();
+        assert!(err.is_wire_format_error(), "{err}");
+        assert!(err.to_string().contains("latest version"), "{err}");
+    }
+
+    /// The common case — the latest version *is* the local schema — writes
+    /// exactly what the encoder's own schema writes.
+    #[tokio::test]
+    async fn an_identical_latest_schema_changes_nothing() {
+        let registry = Latest::new(LOCAL);
+        let framed = encoder(&registry)
+            .encode(local_value(), "orders", EncodeTarget::Value)
+            .await
+            .unwrap();
+        assert_eq!(&framed[5..], &[2, 6]);
+    }
 }

@@ -302,3 +302,108 @@ proptest! {
         }
     }
 }
+
+// ── Synchronous codec decode ──────────────────────────────────────────────
+
+/// `try_decode` runs on warm caches, so hostile bytes reach the full codec
+/// parse — Avro, JSON validation, Protobuf — not just the framing check.
+#[cfg(all(feature = "avro", feature = "json", feature = "protobuf"))]
+mod try_decode {
+    use std::sync::{Arc, LazyLock};
+
+    use proptest::prelude::*;
+    use prost_reflect::prost_types::Timestamp;
+    use schemreg::{
+        AvroSchemaDecoder, JsonSchemaDecoder, ProtobufSchemaDecoder, Result, Schema, SchemaId,
+        SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaType, SchemaVersion,
+        WireRecord, encode_wire_format,
+    };
+
+    const ID: u32 = 7;
+
+    struct One(Arc<Schema>);
+
+    impl SchemaRegistryClient for One {
+        async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
+            if id == SchemaId::new(ID) {
+                Ok(Arc::clone(&self.0))
+            } else {
+                Err(SchemaRegError::api(40403, "not found"))
+            }
+        }
+        async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn register_schema(
+            &self,
+            _: &str,
+            _: &str,
+            _: SchemaType,
+            _: &[SchemaReference],
+        ) -> Result<SchemaId> {
+            Ok(SchemaId::new(ID))
+        }
+    }
+
+    fn one(schema_type: SchemaType, text: &str) -> One {
+        One(Arc::new(Schema::new(SchemaId::new(ID), schema_type, text)))
+    }
+
+    struct Warm {
+        avro: AvroSchemaDecoder<One>,
+        json: JsonSchemaDecoder<One>,
+        protobuf: ProtobufSchemaDecoder<One>,
+    }
+
+    static WARM: LazyLock<Warm> = LazyLock::new(|| {
+        let warm = Warm {
+            avro: AvroSchemaDecoder::new(one(
+                SchemaType::Avro,
+                r#"{"type":"record","name":"R","fields":[{"name":"s","type":"string"},
+                   {"name":"a","type":{"type":"array","items":"long"}}]}"#,
+            )),
+            json: JsonSchemaDecoder::with_validation(one(
+                SchemaType::Json,
+                r#"{"type":"object","properties":{"s":{"type":"string"}}}"#,
+            )),
+            protobuf: ProtobufSchemaDecoder::new(one(SchemaType::Protobuf, "")),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                warm.avro.prepare(SchemaId::new(ID)).await.unwrap();
+                warm.json.prepare(SchemaId::new(ID)).await.unwrap();
+            });
+        warm
+    });
+
+    fn decode_all(record: WireRecord) {
+        let _ = WARM.avro.try_decode(record.clone());
+        let _ = WARM.json.try_decode(record.clone());
+        let _ = WARM.protobuf.decode::<Timestamp>(record);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        /// SR-001: arbitrary payload behind a valid, warm prefix.
+        #[test]
+        fn try_decode_never_panics_on_any_payload(payload: Vec<u8>) {
+            decode_all(encode_wire_format(SchemaId::new(ID), &payload).into());
+        }
+
+        /// SR-001: arbitrary record bytes and an arbitrary schema-id header.
+        #[test]
+        fn try_decode_never_panics_on_any_record(data: Vec<u8>, header: Option<Vec<u8>>) {
+            let mut record = WireRecord::new(data);
+            if let Some(header) = header {
+                record = record.with_schema_id_header(header);
+            }
+            decode_all(record);
+        }
+    }
+}

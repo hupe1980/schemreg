@@ -64,6 +64,10 @@
 
 use std::sync::Arc;
 
+/// The `serde_json` this module is built on, re-exported for its
+/// [`Value`] and `json!`.
+pub use serde_json;
+
 use bytes::Bytes;
 use jsonschema::Validator;
 use serde::Serialize;
@@ -350,10 +354,9 @@ pub struct JsonSchemaEncoder<C> {
     cache: InMemoryCache<String, EncoderEntry>,
 }
 
-impl<C: std::fmt::Debug> std::fmt::Debug for JsonSchemaEncoder<C> {
+impl<C> std::fmt::Debug for JsonSchemaEncoder<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JsonSchemaEncoder")
-            .field("registry", &self.registry)
             .field("record_name", &self.record_name)
             .field("strategy", &self.strategy)
             .field("validate_on_encode", &self.validate_on_encode)
@@ -423,26 +426,42 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
             .await
     }
 
-    /// Serialise `value` and its subject's identifier, validating and framing
-    /// exactly as [`encode`](Self::encode) does.
-    async fn serialise(
-        &self,
-        value: &Value,
-        topic: &str,
-        target: EncodeTarget,
-    ) -> Result<(SchemaKey, Vec<u8>)> {
-        let subject = self
-            .strategy
-            .subject_name(topic, self.record_name.as_deref(), target)?;
-        let entry = self.resolve_subject(&subject).await?;
+    /// The subject `topic` and `target` map to under the configured strategy.
+    fn subject(&self, topic: &str, target: EncodeTarget) -> Result<String> {
+        self.strategy
+            .subject_name(topic, self.record_name.as_deref(), target)
+    }
 
+    /// The cached entry for `subject`, without ever resolving it.
+    fn cached_entry(&self, subject: String) -> Result<Arc<EncoderEntry>> {
+        self.cache
+            .get(&subject)
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
+    }
+
+    /// Validate (when enabled) and serialise `value` for a resolved subject.
+    fn serialise(&self, entry: &EncoderEntry, value: &Value) -> Result<Vec<u8>> {
         if self.validate_on_encode {
             validate(&entry.validator, value)?;
         }
+        serde_json::to_vec(value)
+            .map_err(|e| SchemaRegError::wire_format(format!("JSON serialization failed: {e}")))
+    }
 
-        let raw = serde_json::to_vec(value)
-            .map_err(|e| SchemaRegError::wire_format(format!("JSON serialization failed: {e}")))?;
-        Ok((entry.key, raw))
+    /// Resolve the subject for `topic` and `target` now, exactly as the first
+    /// [`encode`](Self::encode) would, and return the identifier it frames with.
+    ///
+    /// Call it at startup: a [`LookupOnly`](SchemaResolution::LookupOnly)
+    /// producer whose schema is not registered fails here rather than on its
+    /// first record, and the synchronous [`try_encode`](Self::try_encode) works
+    /// from then on.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode), minus validation and serialisation.
+    pub async fn prepare(&self, topic: &str, target: EncodeTarget) -> Result<SchemaKey> {
+        let subject = self.subject(topic, target)?;
+        Ok(self.resolve_subject(&subject).await?.key)
     }
 
     /// Serialise `value` to Confluent-framed JSON bytes.
@@ -456,8 +475,29 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     /// - Validation errors if `validate_on_encode` is `true` and `value` is invalid.
     /// - Serialisation errors (should not occur for well-formed `serde_json::Value`).
     pub async fn encode(&self, value: &Value, topic: &str, target: EncodeTarget) -> Result<Bytes> {
-        let (key, raw) = self.serialise(value, topic, target).await?;
-        Ok(encode_wire_format(key, &raw))
+        let entry = self.resolve_subject(&self.subject(topic, target)?).await?;
+        Ok(encode_wire_format(
+            entry.key,
+            &self.serialise(&entry, value)?,
+        ))
+    }
+
+    /// [`encode`](Self::encode), synchronously, from the subject cache only.
+    ///
+    /// Never calls the registry and never blocks: made for synchronous hooks
+    /// such as a Kafka client's serializer.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaRegError::NotCached`] if the subject was never resolved — call
+    /// [`prepare`](Self::prepare) first — or was invalidated or evicted since;
+    /// otherwise as [`encode`](Self::encode).
+    pub fn try_encode(&self, value: &Value, topic: &str, target: EncodeTarget) -> Result<Bytes> {
+        let entry = self.cached_entry(self.subject(topic, target)?)?;
+        Ok(encode_wire_format(
+            entry.key,
+            &self.serialise(&entry, value)?,
+        ))
     }
 
     /// Serialise `value` with the identifier in a Kafka header instead of in
@@ -476,8 +516,26 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
         topic: &str,
         target: EncodeTarget,
     ) -> Result<HeaderFramed> {
-        let (key, raw) = self.serialise(value, topic, target).await?;
-        Ok(HeaderFramed::new(target, key, None, Bytes::from(raw)))
+        let entry = self.resolve_subject(&self.subject(topic, target)?).await?;
+        let raw = self.serialise(&entry, value)?;
+        Ok(HeaderFramed::new(target, entry.key, None, Bytes::from(raw)))
+    }
+
+    /// [`encode_with_header`](Self::encode_with_header), synchronously, from
+    /// the subject cache only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_with_header(
+        &self,
+        value: &Value,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        let entry = self.cached_entry(self.subject(topic, target)?)?;
+        let raw = self.serialise(&entry, value)?;
+        Ok(HeaderFramed::new(target, entry.key, None, Bytes::from(raw)))
     }
 
     /// Serialise any `serde::Serialize` value to Confluent-framed JSON bytes.
@@ -496,11 +554,59 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
         topic: &str,
         target: EncodeTarget,
     ) -> Result<Bytes> {
-        let json_value = serde_json::to_value(value).map_err(|e| {
-            SchemaRegError::wire_format(format!("failed to convert value to JSON: {e}"))
-        })?;
-        self.encode(&json_value, topic, target).await
+        self.encode(&to_json_value(value)?, topic, target).await
     }
+
+    /// [`encode_with_header`](Self::encode_with_header) for any
+    /// `serde::Serialize` value.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_ser`](Self::encode_ser).
+    pub async fn encode_ser_with_header<T: Serialize>(
+        &self,
+        value: &T,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        self.encode_with_header(&to_json_value(value)?, topic, target)
+            .await
+    }
+
+    /// [`encode_ser_with_header`](Self::encode_ser_with_header), synchronously,
+    /// from the subject cache only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_ser_with_header<T: Serialize>(
+        &self,
+        value: &T,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        self.try_encode_with_header(&to_json_value(value)?, topic, target)
+    }
+
+    /// [`encode_ser`](Self::encode_ser), synchronously, from the subject cache
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_ser<T: Serialize>(
+        &self,
+        value: &T,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<Bytes> {
+        self.try_encode(&to_json_value(value)?, topic, target)
+    }
+}
+
+fn to_json_value<T: Serialize>(value: &T) -> Result<Value> {
+    serde_json::to_value(value)
+        .map_err(|e| SchemaRegError::wire_format(format!("failed to convert value to JSON: {e}")))
 }
 
 // ── JsonSchemaEncoderBuilder ──────────────────────────────────────────────
@@ -798,6 +904,13 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
         self.schema_cache
             .get_or_fetch(key, || async move {
                 let registry_schema = self.registry.get_schema_by_key(key).await?;
+                if registry_schema.schema_type != SchemaType::Json {
+                    return Err(SchemaRegError::wire_format(format!(
+                        "schema {key} is registered as {}, not JSON Schema; this record \
+                         belongs to another decoder",
+                        registry_schema.schema_type
+                    )));
+                }
                 let mut refs = ReferenceSet::default();
                 let mut visited = std::collections::HashSet::new();
                 collect_reference_closure(
@@ -813,6 +926,23 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
             .await
     }
 
+    /// Fetch, resolve and compile the writer schema for `key` now, so that
+    /// [`try_decode`](Self::try_decode) can validate records naming it.
+    ///
+    /// A no-op on a decoder built without validation, which never needs a
+    /// schema.
+    ///
+    /// # Errors
+    ///
+    /// The registry's error if the schema or one of its references cannot be
+    /// fetched, or a compile error if it is not a valid JSON Schema.
+    pub async fn prepare(&self, key: impl Into<SchemaKey>) -> Result<()> {
+        if self.validate_on_decode {
+            self.get_validator(key.into()).await?;
+        }
+        Ok(())
+    }
+
     /// Decode a JSON Schema record to a [`serde_json::Value`].
     ///
     /// Pass the record's bytes for prefix framing, or a [`WireRecord`] built
@@ -826,17 +956,35 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
     /// - Validation failure when `validate_on_decode` is `true`.
     pub async fn decode(&self, record: impl Into<WireRecord>) -> Result<Value> {
         let unframed = unframe(&record.into(), false)?;
-        let key = unframed.key;
-
-        let value: Value = serde_json::from_slice(&unframed.payload).map_err(|e| {
-            SchemaRegError::wire_format(format!("JSON deserialisation failed: {e}"))
-        })?;
-
+        let value = parse_json(&unframed.payload)?;
         if self.validate_on_decode {
-            let validator = self.get_validator(key).await?;
+            validate(&*self.get_validator(unframed.key).await?, &value)?;
+        }
+        Ok(value)
+    }
+
+    /// [`decode`](Self::decode), synchronously, from the validator cache only.
+    ///
+    /// Never calls the registry and never blocks. Without validation it never
+    /// needs the cache; with it, a record naming a schema this decoder has not
+    /// seen fails with [`SchemaRegError::NotCached`] — fall back to
+    /// [`decode`](Self::decode), or [`prepare`](Self::prepare) the schemas you
+    /// expect.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaRegError::NotCached`] on a cold schema; otherwise as
+    /// [`decode`](Self::decode).
+    pub fn try_decode(&self, record: impl Into<WireRecord>) -> Result<Value> {
+        let unframed = unframe(&record.into(), false)?;
+        let value = parse_json(&unframed.payload)?;
+        if self.validate_on_decode {
+            let validator = self
+                .schema_cache
+                .get(&unframed.key)
+                .ok_or_else(|| SchemaRegError::schema_not_cached(unframed.key))?;
             validate(&validator, &value)?;
         }
-
         Ok(value)
     }
 
@@ -851,13 +999,31 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
     /// Returns an error if decoding fails, or if the value cannot be
     /// deserialised into `T`.
     pub async fn decode_de<T: DeserializeOwned>(&self, record: impl Into<WireRecord>) -> Result<T> {
-        let value = self.decode(record).await?;
-        serde_json::from_value(value).map_err(|e| {
-            SchemaRegError::wire_format(format!(
-                "failed to deserialise JSON value into target type: {e}"
-            ))
-        })
+        from_json_value(self.decode(record).await?)
     }
+
+    /// [`decode_de`](Self::decode_de), synchronously, from the validator cache
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_decode`](Self::try_decode).
+    pub fn try_decode_de<T: DeserializeOwned>(&self, record: impl Into<WireRecord>) -> Result<T> {
+        from_json_value(self.try_decode(record)?)
+    }
+}
+
+fn parse_json(payload: &[u8]) -> Result<Value> {
+    serde_json::from_slice(payload)
+        .map_err(|e| SchemaRegError::wire_format(format!("JSON deserialisation failed: {e}")))
+}
+
+fn from_json_value<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|e| {
+        SchemaRegError::wire_format(format!(
+            "failed to deserialise JSON value into target type: {e}"
+        ))
+    })
 }
 
 impl<C> std::fmt::Debug for JsonSchemaEncoderBuilder<C> {

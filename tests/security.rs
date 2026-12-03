@@ -179,6 +179,9 @@ mod confluent_guards {
             "http://192.168.1.10:8081",
             // Must not be mistaken for localhost.
             "http://localhost.evil.com:8081",
+            // The scheme is case-insensitive; reqwest sends this as plain HTTP.
+            "HTTP://registry.example.com",
+            "Http://registry.example.com",
         ] {
             let err = ConfluentSchemaRegistry::builder()
                 .url(url)
@@ -187,6 +190,22 @@ mod confluent_guards {
                 .unwrap_err();
             assert!(err.is_config_error(), "{url}: {err}");
             assert!(err.to_string().contains("HTTPS"), "{url}: {err}");
+        }
+    }
+
+    /// Only HTTP(S) reaches the transport.
+    #[test]
+    fn unsupported_schemes_are_refused() {
+        for url in [
+            "ftp://registry.example.com",
+            "file:///etc/passwd",
+            "registry:8081",
+        ] {
+            let err = ConfluentSchemaRegistry::builder()
+                .url(url)
+                .build()
+                .unwrap_err();
+            assert!(err.is_config_error(), "{url}: {err}");
         }
     }
 
@@ -414,6 +433,20 @@ mod apicurio_guards {
                 .build()
                 .is_err(),
             "cleartext auth to a remote host must be refused"
+        );
+        assert!(
+            ApicurioSchemaRegistry::builder()
+                .url("HTTP://registry.example.com")
+                .bearer_token("t0ken")
+                .build()
+                .is_err(),
+            "the cleartext check must not depend on the scheme's letter case"
+        );
+        assert!(
+            ApicurioSchemaRegistry::builder()
+                .url("ftp://registry.example.com")
+                .build()
+                .is_err()
         );
         assert!(
             ApicurioSchemaRegistry::builder()

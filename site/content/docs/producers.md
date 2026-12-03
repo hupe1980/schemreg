@@ -49,16 +49,14 @@ records nobody registered a schema for.
 Where the registry is a governance boundary, grant the producer read-only
 credentials and set this. It is the single most consequential setting here.
 
-### No mode changes what is serialised
+### `UseLatestVersion` writes with the head's schema
 
-Every mode serialises with the schema the encoder was built with. What changes
-is which identifier the frame carries.
-
-That matters most for `UseLatestVersion`: the payload is written against the
-encoder's own schema but tagged with the subject head's identifier. Avro
-resolution on the consumer side makes that work for a compatible evolution and
-*only* for a compatible evolution. Keep the subject's compatibility level
-enforcing that — the same contract the Java serde relies on.
+The frame carries the subject head's ID, so the bytes must match the head's
+schema. The Avro encoder resolves its value into the head's schema — added
+fields take their defaults, `int` widens to `long` — exactly as Confluent's Java
+serializer does. A value the head cannot represent is an encode error, and
+nothing is framed. JSON and Protobuf payloads are written as the encoder's own
+message; keep the subject's compatibility level enforcing that they still read.
 
 ### Resolution is cached per subject
 
@@ -70,6 +68,10 @@ producer picks up a newer head without a restart:
 ```rust,ignore
 encoder.invalidate_subject("orders-value");
 ```
+
+`prepare(topic, target)` resolves a subject ahead of time. Call it at startup to
+surface a missing or unreadable subject before the first record, and before
+using the synchronous `try_encode*` methods, which only read this cache.
 
 ## 2. Which framing carries it?
 

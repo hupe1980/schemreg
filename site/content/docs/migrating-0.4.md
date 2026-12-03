@@ -1,7 +1,7 @@
 +++
 title = "Migrating to 0.4"
 description = "Upgrade path from schemreg 0.3.x to 0.4.0, including the critical Protobuf message-index framing fix."
-weight = 15
+weight = 16
 +++
 
 Most upgrades from 0.3.x are a version bump. The sections below are the ones

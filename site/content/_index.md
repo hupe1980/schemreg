@@ -85,8 +85,9 @@ features = [
 producer_points = [
   "`AutoRegister` — the default, matching `auto.register.schemas=true`. Needs `Subject:Write`.",
   "`LookupOnly` — finds the registration or fails. Needs only `Subject:Read`.",
-  "`UseLatestVersion` — follows the subject's head, matching `use.latest.version`.",
+  "`UseLatestVersion` — follows the subject's head and writes with its schema, matching `use.latest.version`.",
   "A drifted schema fails at the first encode with an error that is **not** retryable, so a retry loop stops instead of spinning.",
+  "`prepare` once, then `try_encode` with no I/O — for a Kafka client's synchronous serializer hook.",
 ]
 
 producer_code = '''

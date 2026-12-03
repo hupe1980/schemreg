@@ -1,0 +1,16 @@
+# A krafka `Serializer` over a schemreg encoder — run by `just examples`.
+#
+# Its own package, not an example of the crate: krafka needs Rust 1.95, above
+# schemreg's MSRV, and stays out of schemreg's dependency graph this way.
+[package]
+name         = "schemreg-krafka-example"
+version      = "0.0.0"
+edition      = "2024"
+publish      = false
+
+[dependencies]
+schemreg = { path = "../..", features = ["avro"] }
+krafka   = { version = "0.33", default-features = false, features = ["rustls-aws-lc-rs"] }
+bytes    = "1"
+serde    = { version = "1", features = ["derive"] }
+tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }

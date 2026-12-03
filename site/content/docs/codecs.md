@@ -231,8 +231,13 @@ unknown fields:
 let decoder = ProtobufSchemaDecoder::new(cached)
     .with_expected_descriptor(&Order::default().descriptor())?;
 
-let order: Order = decoder.decode(framed).await?;   // wrong type ⇒ WireFormat error
+let order: Order = decoder.decode(framed)?;   // synchronous; wrong path ⇒ WireFormat error
 ```
+
+The check compares message-index paths, which locate a message *within* its
+`.proto` file: it tells `Order` from `Invoice` in one file, but the first message
+of any file is `[0]`. When several files share a topic, compare
+`schema_for(record)` against the schema you expect as well.
 
 For routing, `unframe` strips the header and reports the message-index path
 without decoding, so a dispatcher can pick the concrete type first.

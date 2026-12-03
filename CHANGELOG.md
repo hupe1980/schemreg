@@ -8,6 +8,68 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ---
 
+## [0.8.0] — 2026-12-03
+
+Every codec gets a synchronous, cache-only path for Kafka clients with
+synchronous serializer hooks; Apicurio interoperates with Apicurio 3 producers;
+`UseLatestVersion` writes Avro a consumer can read.
+
+See the [0.8 migration guide](https://hupe1980.github.io/schemreg/docs/migrating-0-8/).
+
+### ✨ Added
+
+- **Synchronous, cache-only codecs.** Every encoder has `prepare(topic, target)`
+  and `try_encode`, `try_encode_with_header` (and `try_encode_ser*` on Avro and
+  JSON); the Avro and JSON decoders have `prepare(id)` and `try_decode`
+  (`try_decode_de`); Protobuf decoding is synchronous outright. A cold cache is
+  `SchemaRegError::NotCached` (`is_not_cached()`), never I/O.
+- **`examples/krafka`**: a krafka 0.33 `Serializer` over `prepare` +
+  `try_encode_ser`.
+- **`ApicurioIdKind`** and `ApicurioSchemaRegistryBuilder::id_kind`.
+- `encode_ser_with_header` on the Avro and JSON encoders.
+- Re-exports `schemreg::avro::apache_avro`, `schemreg::json::serde_json`,
+  `schemreg::protobuf::{prost, prost_reflect}`.
+- `SchemaRegError::status()` covers registry API errors too.
+
+### 🐛 Fixed
+
+- **`UseLatestVersion` + Avro framed the local schema's bytes with the latest
+  ID**, so an added field made consumers fail or read wrong values. The value is
+  now resolved into the latest schema; one it cannot represent is an encode
+  error.
+- **Confluent JSON error bodies hid the HTTP status**: a 500 or 429 with
+  `{"error_code":500}` was not retryable, a `{"error_code":404}` not
+  `is_not_found()`.
+- **`HTTP://` with credentials was accepted** off loopback; the scheme check was
+  case-sensitive. Schemes other than `http`/`https` are refused.
+- **Apicurio `get_latest_schema` could pair one version's ID with the next
+  version's text** when a registration landed between its two requests.
+- **Apicurio rule violations** were not `is_incompatible()` /
+  `is_invalid_schema()`.
+- **`AnySchemaCache::warm_cache` turned every failure into `InvalidState`**; it
+  now returns a per-ID error (a retryable one if any), so predicates classify it.
+- **Avro and JSON decoders accepted a writer schema of another type**, so a JSON
+  Schema `{"type":"string"}` decoded garbage as Avro.
+
+### ⚡ Changed
+
+- `jsonschema` 0.64, `apache-avro` 0.23.
+- `WireFormatDecoder::with_glue` no longer needs the `glue` feature; a ZLIB
+  record without it is `NotSupported`.
+
+### 💥 Breaking
+
+- **The Apicurio wire ID is a `contentId` by default**, as Apicurio 3's serdes
+  write it. Set `.id_kind(ApicurioIdKind::GlobalId)` for registries written with
+  global IDs.
+- **`ProtobufSchemaDecoder::decode` is synchronous**; drop the `.await`.
+- **`SchemaRegError::Api` has a `status` field**, and a new `NotCached` variant.
+- **Apicurio's `*_impl` methods are private**; call the trait methods.
+- **`ConfluentSchemaRegistry::new` / builders reject non-`http(s)` URLs.**
+- `apache-avro` 0.23 types appear in the Avro codec's API.
+
+---
+
 ## [0.7.0] — 2026-11-09
 
 Consumers read Confluent header-mode records through every codec; the TLS stack
@@ -519,6 +581,10 @@ coalescing per-task cost *falls* from 8.06 µs at 1 task to 0.33 µs at 256.
 - Initial release: Confluent and AWS Glue wire formats, trait-based client
   abstraction, in-memory caching with in-flight coalescing, Avro codec.
 
+[0.8.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.8.0
+[0.7.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.7.0
+[0.6.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.6.0
+[0.5.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.5.0
 [0.4.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.4.0
 [0.3.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.3.0
 [0.2.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.2.0
