@@ -93,8 +93,7 @@ encoder.prepare("orders", EncodeTarget::Value).await?;   // before the first sen
 ```
 
 A subject that was not prepared fails with `is_not_cached()` — never a blocking
-lookup. The [`krafka` example](https://github.com/hupe1980/schemreg/tree/main/examples/krafka)
-also places the ID in a header.
+lookup. The repository's `examples/krafka` also places the ID in a header.
 
 Decoders work the same way: `try_decode` succeeds once the writer schema is
 cached (`decoder.prepare(id).await` warms it). On the consumer side the writer
