@@ -129,6 +129,11 @@ pub enum SchemaRegError {
         error_code: i32,
         /// Human-readable message from the registry.
         message: String,
+        /// The HTTP status of the response, when the error came from one.
+        ///
+        /// Classification consults it: a registry that answers a 503 with a
+        /// well-formed `{"error_code": 503}` body is still having an outage.
+        status: Option<u16>,
     },
 
     /// A non-JSON or unrecognised HTTP error response from the registry.
@@ -160,9 +165,31 @@ pub enum SchemaRegError {
     /// The operation is not supported by this registry implementation.
     #[error("not supported: {0}")]
     NotSupported(String),
+
+    /// A synchronous `try_` call found no cached entry for the subject or
+    /// schema it needed.
+    ///
+    /// **Not** retryable — calling again changes nothing. Warm the cache with
+    /// `prepare(..).await`, or with one ordinary async `encode`/`decode`, and
+    /// the `try_` call succeeds from then on.
+    #[error("not cached: {0}")]
+    NotCached(String),
 }
 
 impl SchemaRegError {
+    /// One error that stands for a batch of per-ID failures, so the predicates
+    /// still classify it: a retryable one if any, else the first.
+    pub(crate) fn representative<K>(failures: Vec<(K, SchemaRegError)>) -> SchemaRegError {
+        let mut errors = failures.into_iter().map(|(_, e)| e);
+        let Some(first) = errors.next() else {
+            return SchemaRegError::invalid_state("warm_cache failed with no recorded error");
+        };
+        if first.is_retryable() {
+            return first;
+        }
+        errors.find(SchemaRegError::is_retryable).unwrap_or(first)
+    }
+
     /// Create a network transport error.
     #[cold]
     pub fn network<E: std::error::Error + Send + Sync + 'static>(source: E) -> Self {
@@ -178,12 +205,23 @@ impl SchemaRegError {
         }
     }
 
-    /// Create a structured API error.
+    /// Create a structured API error that did not come from an HTTP response.
     #[cold]
     pub fn api(error_code: i32, message: impl Into<String>) -> Self {
         Self::Api {
             error_code,
             message: message.into(),
+            status: None,
+        }
+    }
+
+    /// Create a structured API error parsed out of an HTTP response.
+    #[cold]
+    pub fn api_with_status(status: u16, error_code: i32, message: impl Into<String>) -> Self {
+        Self::Api {
+            error_code,
+            message: message.into(),
+            status: Some(status),
         }
     }
 
@@ -220,6 +258,37 @@ impl SchemaRegError {
     #[cold]
     pub fn not_supported(message: impl Into<String>) -> Self {
         Self::NotSupported(message.into())
+    }
+
+    /// Create a not-cached error, for a synchronous call on a cold cache.
+    #[cold]
+    pub fn not_cached(message: impl Into<String>) -> Self {
+        Self::NotCached(message.into())
+    }
+
+    /// The subject an encoder's `try_` method needed was never resolved.
+    #[cfg(any(
+        feature = "confluent",
+        feature = "avro",
+        feature = "json",
+        feature = "protobuf"
+    ))]
+    #[cold]
+    pub(crate) fn subject_not_prepared(subject: &str) -> Self {
+        Self::NotCached(format!(
+            "subject '{subject}' is not prepared; call `prepare(topic, target).await` \
+             (or one async `encode`) before the synchronous `try_encode`"
+        ))
+    }
+
+    /// The writer schema a decoder's `try_` method needed was never fetched.
+    #[cfg(any(feature = "avro", feature = "json"))]
+    #[cold]
+    pub(crate) fn schema_not_cached(key: crate::types::SchemaKey) -> Self {
+        Self::NotCached(format!(
+            "schema {key} is not cached; call `prepare(key).await` (or one async \
+             `decode`) before the synchronous `try_decode`"
+        ))
     }
 
     // ── Predicate helpers ─────────────────────────────────────────────────
@@ -270,6 +339,13 @@ impl SchemaRegError {
         matches!(self, Self::NotSupported(_))
     }
 
+    /// Returns `true` if a synchronous `try_` call hit a cold cache — see
+    /// [`NotCached`](Self::NotCached).
+    #[must_use]
+    pub fn is_not_cached(&self) -> bool {
+        matches!(self, Self::NotCached(_))
+    }
+
     /// Returns `true` if this is an [`InvalidState`](Self::InvalidState) variant.
     #[must_use]
     pub fn is_invalid_state(&self) -> bool {
@@ -290,6 +366,7 @@ impl SchemaRegError {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Auth { status, .. } | Self::Http { status, .. } => Some(*status),
+            Self::Api { status, .. } => *status,
             _ => None,
         }
     }
@@ -312,12 +389,16 @@ impl SchemaRegError {
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         match self {
-            Self::Api { error_code, .. } => matches!(
-                *error_code,
-                error_code::SUBJECT_NOT_FOUND
-                    | error_code::VERSION_NOT_FOUND
-                    | error_code::SCHEMA_NOT_FOUND
-            ),
+            Self::Api {
+                error_code, status, ..
+            } => {
+                matches!(
+                    *error_code,
+                    error_code::SUBJECT_NOT_FOUND
+                        | error_code::VERSION_NOT_FOUND
+                        | error_code::SCHEMA_NOT_FOUND
+                ) || (*status == Some(404) && *error_code == 404)
+            }
             Self::Http { status, .. } => *status == 404,
             _ => false,
         }
@@ -348,7 +429,8 @@ impl SchemaRegError {
     ///
     /// Retryable:
     /// - transport-level [`Network`](Self::Network) failures;
-    /// - HTTP 429 and every HTTP 5xx response;
+    /// - HTTP 429 and every HTTP 5xx response — whatever error code its body
+    ///   carries;
     /// - [`Api`](Self::Api) errors in the registry's `5xxxx` range — a failed
     ///   backing store, an internal timeout, a leaderless cluster, or a write
     ///   that could not be forwarded to the leader. These arrive as a *parsed
@@ -358,7 +440,7 @@ impl SchemaRegError {
     ///
     /// Not retryable: [`Tls`](Self::Tls), [`Auth`](Self::Auth), [`Config`](Self::Config),
     /// [`WireFormat`](Self::WireFormat), [`NotSupported`](Self::NotSupported),
-    /// [`InvalidState`](Self::InvalidState), and every 4xx-range
+    /// [`InvalidState`](Self::InvalidState), [`NotCached`](Self::NotCached), and every 4xx-range
     /// [`Api`](Self::Api) code — retrying those reproduces the same failure and
     /// burns the caller's budget.
     ///
@@ -370,7 +452,12 @@ impl SchemaRegError {
         match self {
             Self::Network(_) => true,
             Self::Http { status, .. } => *status == 429 || (500..600).contains(status),
-            Self::Api { error_code, .. } => error_code::SERVER_ERROR_RANGE.contains(error_code),
+            Self::Api {
+                error_code, status, ..
+            } => {
+                error_code::SERVER_ERROR_RANGE.contains(error_code)
+                    || matches!(status, Some(429 | 500..=599))
+            }
             _ => false,
         }
     }
@@ -455,6 +542,17 @@ mod tests {
         assert!(!SchemaRegError::not_supported("nope").is_retryable());
     }
 
+    /// A synchronous call on a cold cache can never succeed by being repeated.
+    #[test]
+    fn not_cached_is_its_own_permanent_kind() {
+        let err = SchemaRegError::not_cached("subject 'orders-value' is not prepared");
+        assert!(err.is_not_cached());
+        assert!(!err.is_retryable());
+        assert!(!err.is_not_found());
+        assert!(err.to_string().contains("orders-value"));
+        assert!(err.to_string().contains("prepare"));
+    }
+
     #[test]
     fn status_and_error_code_accessors() {
         assert_eq!(SchemaRegError::auth(403, "x").status(), Some(403));
@@ -462,5 +560,23 @@ mod tests {
         assert_eq!(SchemaRegError::api(40401, "x").status(), None);
         assert_eq!(SchemaRegError::api(40401, "x").error_code(), Some(40401));
         assert_eq!(SchemaRegError::config("x").error_code(), None);
+        assert_eq!(
+            SchemaRegError::api_with_status(503, 50001, "x").status(),
+            Some(503)
+        );
+    }
+
+    /// Confluent's REST layer reports generic failures with the HTTP status as
+    /// the error code: a well-formed body must not hide an outage or a 404.
+    #[test]
+    fn a_json_body_does_not_override_the_http_status() {
+        assert!(SchemaRegError::api_with_status(500, 500, "boom").is_retryable());
+        assert!(SchemaRegError::api_with_status(429, 42901, "slow down").is_retryable());
+        assert!(SchemaRegError::api_with_status(503, 40401, "odd").is_retryable());
+        let not_found = SchemaRegError::api_with_status(404, 404, "HTTP 404 Not Found");
+        assert!(not_found.is_not_found());
+        assert!(!not_found.is_retryable());
+        // A 422 with a 4xxxx code stays permanent.
+        assert!(!SchemaRegError::api_with_status(422, 42201, "bad").is_retryable());
     }
 }

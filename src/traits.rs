@@ -88,19 +88,20 @@ macro_rules! with_registry_methods {
 /// ```rust
 /// use std::sync::Arc;
 /// use schemreg::{Schema, SchemaId, SchemaReference, SchemaRegistryClient, SchemaType, SchemaVersion};
-/// use schemreg::error::{Result, SchemaRegError};
+/// use schemreg::error::{error_code, Result, SchemaRegError};
 ///
 /// struct InMemoryRegistry;
 ///
 /// impl SchemaRegistryClient for InMemoryRegistry {
 ///     async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-///         Err(SchemaRegError::invalid_state(format!("schema {id} not found")))
+///         // A not-found code makes `is_not_found()` true for callers.
+///         Err(SchemaRegError::api(error_code::SCHEMA_NOT_FOUND, format!("schema {id} not found")))
 ///     }
 ///     async fn get_latest_schema(&self, subject: &str) -> Result<Arc<Schema>> {
-///         Err(SchemaRegError::invalid_state(format!("subject {subject} not found")))
+///         Err(SchemaRegError::api(error_code::SUBJECT_NOT_FOUND, format!("subject {subject} not found")))
 ///     }
 ///     async fn get_schema_by_version(&self, subject: &str, version: SchemaVersion) -> Result<Arc<Schema>> {
-///         Err(SchemaRegError::invalid_state(format!("{subject}@{version} not found")))
+///         Err(SchemaRegError::api(error_code::VERSION_NOT_FOUND, format!("{subject}@{version} not found")))
 ///     }
 ///     async fn register_schema(
 ///         &self, _subject: &str, _schema: &str,
@@ -493,6 +494,11 @@ pub trait AnySchemaCache: Send + Sync {
     /// Invalidate all cache entries.
     fn invalidate_all(&self);
     /// Pre-warm the cache for a set of immutable IDs.
+    ///
+    /// # Errors
+    ///
+    /// One of the per-ID errors — a retryable one if any — so the predicates
+    /// classify it. The concrete caches' inherent `warm_cache` returns all.
     fn warm_cache<'a>(
         &'a self,
         ids: &'a [Self::Id],

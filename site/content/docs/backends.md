@@ -34,20 +34,32 @@ ccompat cannot express:
 - **branch-based version selection**
 - **server-side dereferencing** — `?references=DEREFERENCE`, see below
 
+### Content IDs or global IDs
+
+Apicurio numbers both stored content (`contentId`) and versions (`globalId`).
+The wire ID is a **contentId** by default — what Apicurio 3's own serdes and its
+ccompat API use. Registries written by Apicurio 2-era producers frame global IDs:
+
+```rust,ignore
+let registry = ApicurioSchemaRegistry::builder()
+    .url("https://registry.example.com")
+    .id_kind(ApicurioIdKind::GlobalId)
+    .build()?;
+```
+
+Producer and consumer must agree; the two sequences diverge as soon as content
+repeats.
+
 ### What the native v3 client costs
 
-Registry v3 removed the `X-Registry-GlobalId` / `-Version` / `-ArtifactId`
-response headers that v2 set on content endpoints, so
-`GET /versions/{expr}/content` returns the schema text and nothing that
-identifies it. `get_latest_schema` and `get_schema_by_version` therefore issue
-**two** requests — version metadata, then content — rather than reporting a
-schema with a fabricated ID of `0`. Neither call is on a cached path, since
-`get_latest_schema` must always reach the backend anyway.
+Registry v3 content responses carry no identity headers, so
+`get_latest_schema` and `get_schema_by_version` issue **two** requests: version
+metadata, then that exact version's content by its global ID. The ID and text
+always belong to the same version, even while another producer registers.
+A by-ID lookup in contentId mode is also two requests (a version search for the
+artifact type, then the content); both are cached after the first.
 
-`get_schema_by_id` is unaffected: it addresses `/ids/globalIds/{id}`, where the
-identifier is the thing you looked up with.
-
-An Apicurio global ID is an `int64`; the Confluent wire format carries a `u32`.
+An Apicurio ID is an `int64`; the Confluent wire format carries a `u32`.
 A registry that has outgrown 4 billion versions cannot be framed at all, and the
 client says so rather than truncating into a valid-looking ID that points at a
 different schema.

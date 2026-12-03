@@ -526,11 +526,26 @@ pub(crate) fn percent_encode(input: &str) -> String {
     percent_encoding::utf8_percent_encode(input, &PATH_SEGMENT_ENCODE_SET).to_string()
 }
 
-/// Strip trailing slashes from a URL.
-pub(crate) fn normalize_url(mut url: String) -> String {
-    let trimmed_len = url.trim_end_matches('/').len();
-    url.truncate(trimmed_len);
-    url
+/// Normalise a registry base URL: lowercase the scheme, accept only `http`
+/// and `https`, strip trailing slashes.
+///
+/// Every cleartext check runs on the result, so `HTTP://host` cannot slip past
+/// a `starts_with("http://")`; reqwest would have sent it as plain HTTP.
+pub(crate) fn normalize_url(url: String) -> crate::error::Result<String> {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(crate::error::SchemaRegError::config(
+            "schema registry URL needs a scheme: http:// or https://",
+        ));
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(crate::error::SchemaRegError::config(format!(
+            "schema registry URL scheme '{scheme}' is not supported; use https:// \
+             (or http:// for a loopback development registry)"
+        )));
+    }
+    Ok(format!("{scheme}://{}", rest.trim_end_matches('/')))
 }
 
 /// Returns `true` when `url`'s host is a loopback address.
@@ -723,8 +738,17 @@ mod tests {
 
     #[test]
     fn normalize_url_strips_only_trailing_slashes() {
-        assert_eq!(normalize_url("https://h:8081///".into()), "https://h:8081");
-        assert_eq!(normalize_url("https://h:8081".into()), "https://h:8081");
+        assert_eq!(
+            normalize_url("https://h:8081///".into()).unwrap(),
+            "https://h:8081"
+        );
+        assert_eq!(
+            normalize_url("https://h:8081".into()).unwrap(),
+            "https://h:8081"
+        );
+        assert_eq!(normalize_url("HTTP://Host/".into()).unwrap(), "http://Host");
+        assert!(normalize_url("ftp://h".into()).is_err());
+        assert!(normalize_url("h:8081".into()).is_err());
     }
 
     // ── Retry-After parsing (RFC 9110 §10.2.3) ────────────────────────────

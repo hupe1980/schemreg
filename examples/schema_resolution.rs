@@ -38,9 +38,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     use bytes::Bytes;
     use schemreg::{
-        ConfluentSchemaEncoder, EncodeTarget, Framing, PayloadEncoder, Result, Schema, SchemaGuid,
-        SchemaId, SchemaReference, SchemaRegistryClient, SchemaResolution, SchemaType,
-        SchemaVersion, decode_schema_id_header, decode_wire_format,
+        ConfluentSchemaEncoder, EncodeTarget, Framing, Result, Schema, SchemaGuid, SchemaId,
+        SchemaReference, SchemaRegistryClient, SchemaResolution, SchemaType, SchemaVersion,
+        decode_schema_id_header, decode_wire_format,
     };
 
     const SCHEMA: &str =

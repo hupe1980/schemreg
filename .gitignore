@@ -45,3 +45,6 @@ REVIEW.md
 
 # Python bytecode from concepts/check.py.
 __pycache__/
+
+# Notes for upstream crates (bug reports, feature requests); never committed.
+/FEEDBACK_*.md

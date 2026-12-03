@@ -91,6 +91,81 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
         }
     }
 
+    /// The cached identifier for `subject`, without ever resolving it.
+    fn cached_key(&self, subject: String) -> Result<SchemaKey> {
+        self.key_cache
+            .get(&subject)
+            .map(|key| *key)
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
+    }
+
+    fn header_frame(&self, key: SchemaKey, payload: Bytes, target: EncodeTarget) -> HeaderFramed {
+        let indexes = (self.schema_type == SchemaType::Protobuf)
+            .then_some(self.protobuf_message_indexes.as_slice());
+        HeaderFramed::new(target, key, indexes, payload)
+    }
+
+    /// Resolve the subject for `topic` and `target` now, exactly as the first
+    /// [`encode`](Self::encode) would, and return the identifier it frames with.
+    ///
+    /// Call it at startup: a [`LookupOnly`](SchemaResolution::LookupOnly)
+    /// producer whose schema is not registered fails here rather than on its
+    /// first record, and the synchronous [`try_encode`](Self::try_encode) works
+    /// from then on.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode).
+    pub async fn prepare(
+        &self,
+        topic: &str,
+        record_name: Option<&str>,
+        target: EncodeTarget,
+    ) -> Result<SchemaKey> {
+        self.resolve_key(&self.subject_for(topic, record_name, target)?)
+            .await
+    }
+
+    /// Frame an already-serialised `payload` with the subject's identifier.
+    ///
+    /// `record_name` is required by the `RecordName` and `TopicRecordName`
+    /// subject strategies and ignored by `TopicName`.
+    ///
+    /// # Errors
+    ///
+    /// A strategy error, or the registry's error while resolving the subject.
+    pub async fn encode(
+        &self,
+        payload: Bytes,
+        topic: &str,
+        record_name: Option<&str>,
+        target: EncodeTarget,
+    ) -> Result<Bytes> {
+        let key = self.prepare(topic, record_name, target).await?;
+        Ok(self.frame(key, &payload))
+    }
+
+    /// [`encode`](Self::encode), synchronously, from the subject cache only.
+    ///
+    /// Never calls the registry and never blocks: made for synchronous hooks
+    /// such as a Kafka client's serializer.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaRegError::NotCached`] if the subject was never resolved — call
+    /// [`prepare`](Self::prepare) first — or was invalidated or evicted since;
+    /// otherwise a strategy error.
+    pub fn try_encode(
+        &self,
+        payload: &[u8],
+        topic: &str,
+        record_name: Option<&str>,
+        target: EncodeTarget,
+    ) -> Result<Bytes> {
+        let key = self.cached_key(self.subject_for(topic, record_name, target)?)?;
+        Ok(self.frame(key, payload))
+    }
+
     /// Frame `payload` with the identifier in a Kafka header instead of in the
     /// payload prefix — the placement Confluent Platform 8 introduced.
     ///
@@ -104,8 +179,9 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
     /// [`Framing::SchemaGuid`] is the interoperable choice; an ID is accepted so
     /// header placement also works against a registry that has no GUIDs.
     ///
-    /// Also reachable through [`PayloadEncoder`], so an `Arc<dyn PayloadEncoder>`
-    /// producer is not confined to prefix framing.
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode).
     pub async fn encode_with_header(
         &self,
         payload: Bytes,
@@ -113,18 +189,31 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
         record_name: Option<&str>,
         target: EncodeTarget,
     ) -> Result<HeaderFramed> {
-        let subject = self.subject_for(topic, record_name, target)?;
-        let key = self.resolve_key(&subject).await?;
-        let indexes = (self.schema_type == SchemaType::Protobuf)
-            .then_some(self.protobuf_message_indexes.as_slice());
-        Ok(HeaderFramed::new(target, key, indexes, payload))
+        let key = self.prepare(topic, record_name, target).await?;
+        Ok(self.header_frame(key, payload, target))
+    }
+
+    /// [`encode_with_header`](Self::encode_with_header), synchronously, from
+    /// the subject cache only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_with_header(
+        &self,
+        payload: Bytes,
+        topic: &str,
+        record_name: Option<&str>,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        let key = self.cached_key(self.subject_for(topic, record_name, target)?)?;
+        Ok(self.header_frame(key, payload, target))
     }
 
     /// Return the cached identifier for the given subject, if already resolved.
     ///
-    /// Returns `None` if the subject has not yet been encoded against —
-    /// resolution is deferred until the first
-    /// [`encode`](crate::PayloadEncoder::encode) call. Never triggers one.
+    /// Returns `None` if the subject has not yet been encoded against or
+    /// [prepared](Self::prepare). Never triggers a resolution.
     pub fn cached_schema_key(&self, subject: &str) -> Option<SchemaKey> {
         self.key_cache.get(&subject.to_string()).map(|key| *key)
     }
@@ -177,9 +266,8 @@ impl<C: SchemaRegistryClient> PayloadEncoder for ConfluentSchemaEncoder<C> {
         let topic = topic.to_string();
         let record_name = record_name.map(str::to_string);
         Box::pin(async move {
-            let subject = self.subject_for(&topic, record_name.as_deref(), target)?;
-            let key = self.resolve_key(&subject).await?;
-            Ok(self.frame(key, &payload))
+            ConfluentSchemaEncoder::encode(self, payload, &topic, record_name.as_deref(), target)
+                .await
         })
     }
 

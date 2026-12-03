@@ -21,7 +21,9 @@
 
 use crate::error::{Result, SchemaRegError, error_code};
 use crate::traits::SchemaRegistryClient;
-use crate::types::{SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaType};
+use std::sync::Arc;
+
+use crate::types::{Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaType};
 
 /// Default bound on the number of `subject → identifier` mappings an encoder
 /// keeps in memory.
@@ -47,13 +49,11 @@ pub const DEFAULT_MAX_SUBJECT_CACHE_ENTRIES: usize = 1000;
 /// |---|---|---|---|
 /// | [`AutoRegister`] *(default)* | `POST /subjects/{s}/versions` | `Subject:Write` | the encoder's own |
 /// | [`LookupOnly`] | `POST /subjects/{s}` | `Subject:Read` | the encoder's own |
-/// | [`UseLatestVersion`] | `GET /subjects/{s}/versions/latest` | `Subject:Read` | the encoder's own |
+/// | [`UseLatestVersion`] | `GET /subjects/{s}/versions/latest` | `Subject:Read` | the latest (Avro); the encoder's own (JSON, Protobuf) |
 ///
-/// The last column is not a typo: **no mode changes what is serialised.** The
-/// encoder always serialises with the schema it was built with. What changes is
-/// which identifier the frame carries, and whether a mismatch is silently
-/// papered over (`AutoRegister` creates a new version) or reported
-/// (`LookupOnly` fails).
+/// The first two modes serialise with the schema the encoder was built with;
+/// what differs is whether a mismatch is silently papered over (`AutoRegister`
+/// creates a new version) or reported (`LookupOnly` fails).
 ///
 /// This mirrors the Confluent Java serdes' `auto.register.schemas` and
 /// `use.latest.version` properties, including their defaults.
@@ -96,12 +96,12 @@ pub enum SchemaResolution {
     /// when the registry adds a field with a default that consumers already
     /// expect.
     ///
-    /// The payload is still serialised with the encoder's own schema. Avro
-    /// resolution on the consumer side makes that work for a compatible
-    /// evolution and *only* for a compatible evolution: if the latest version is
-    /// not backward-compatible with what this encoder writes, consumers get
-    /// garbage. Keep the subject's compatibility level enforcing that, which is
-    /// the same contract the Java serde relies on.
+    /// Avro, whose binary encoding is not self-describing, is serialised
+    /// **with the latest schema**: the encoder's value is resolved into it
+    /// (Avro schema resolution — an added field takes its default), exactly as
+    /// the Java serializer does. A value the latest schema cannot represent is
+    /// an encode error. JSON Schema and Protobuf payloads carry their own
+    /// structure, so they are written as the encoder's schema describes.
     ///
     /// Unlike the other two modes this is resolved once per subject and then
     /// cached; call [`invalidate_subject`] on the encoder to pick up a newer
@@ -200,6 +200,7 @@ pub(crate) fn subject_resolution_cancelled(subject: &String) -> SchemaRegError {
 ///
 /// Callers wrap this in their own bounded, coalescing cache; it performs the
 /// round-trips unconditionally.
+#[cfg(any(feature = "confluent", feature = "json", feature = "protobuf", test))]
 pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
     registry: &C,
     resolution: SchemaResolution,
@@ -209,6 +210,33 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
     schema_type: SchemaType,
     references: &[SchemaReference],
 ) -> Result<SchemaKey> {
+    resolve_subject_schema(
+        registry,
+        resolution,
+        framing,
+        subject,
+        schema,
+        schema_type,
+        references,
+    )
+    .await
+    .map(|(key, _)| key)
+}
+
+/// `resolve_schema_key`, also returning the subject's latest registered
+/// schema under [`SchemaResolution::UseLatestVersion`] — the schema the frame
+/// names, which an encoder whose wire format is not self-describing (Avro)
+/// must serialise with.
+pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
+    registry: &C,
+    resolution: SchemaResolution,
+    framing: Framing,
+    subject: &str,
+    schema: &str,
+    schema_type: SchemaType,
+    references: &[SchemaReference],
+) -> Result<(SchemaKey, Option<Arc<Schema>>)> {
+    let mut latest_schema = None;
     let mut resolved = match resolution {
         SchemaResolution::AutoRegister => ResolvedIdentity {
             id: Some(
@@ -242,10 +270,12 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
         }
         SchemaResolution::UseLatestVersion => {
             let latest = registry.get_latest_schema(subject).await?;
-            ResolvedIdentity {
+            let identity = ResolvedIdentity {
                 id: latest.id,
                 guid: latest.guid,
-            }
+            };
+            latest_schema = Some(latest);
+            identity
         }
     };
 
@@ -260,15 +290,13 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
         resolved.guid = registry.get_schema_by_id(id).await?.guid;
     }
 
-    framing.select(&resolved, subject)
+    Ok((framing.select(&resolved, subject)?, latest_schema))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::types::Schema;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SCHEMA: &str = r#"{"type":"string"}"#;

@@ -175,6 +175,12 @@ impl ResolvedAvroSchema {
     }
 
     /// The fully-qualified name of the root type, if it is a named type.
+    /// Whether `other` writes byte-identical data: the same Parsing Canonical
+    /// Form for the root schema.
+    pub(crate) fn same_canonical_form(&self, other: &Self) -> bool {
+        self.root.canonical_form() == other.root.canonical_form()
+    }
+
     pub(crate) fn fullname(&self) -> Option<String> {
         name_of(&self.root)
     }

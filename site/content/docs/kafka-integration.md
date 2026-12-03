@@ -74,13 +74,31 @@ for record in consumer.poll(Duration::from_secs(1)).await? {
 Share one `CachedSchemaRegistry` between producer and consumer: subject lookups
 and ID lookups then warm the same cache.
 
-## Why not the client's serializer hooks?
+## Inside the client's serializer hooks
 
-krafka's `Serializer<T>` and `Deserializer` hooks are synchronous, and
-schemreg's codecs are async — a cold schema means a registry round-trip. Until
-schemreg offers a cache-only synchronous path, encode before the send and
-decode after the poll, as above. Clients with async hooks can wrap the
-object-safe `PayloadEncoder` / `PayloadDecoder` traits directly.
+krafka's `Serializer<T>` is synchronous. Every encoder and decoder has a
+cache-only `try_` twin of its async methods for exactly this: `prepare` the
+subject once at startup, then frame each record with pure CPU.
+
+```rust,ignore
+impl<T: Serialize, C: SchemaRegistryClient> Serializer<T> for AvroSerializer<C> {
+    fn serialize(&self, topic: &str, _: &mut Headers, value: &T) -> krafka::Result<Bytes> {
+        self.encoder
+            .try_encode_ser(value, topic, EncodeTarget::Value)
+            .map_err(|e| KrafkaError::serialization(e.to_string()))
+    }
+}
+
+encoder.prepare("orders", EncodeTarget::Value).await?;   // before the first send
+```
+
+A subject that was not prepared fails with `is_not_cached()` — never a blocking
+lookup. The repository's `examples/krafka` also places the ID in a header.
+
+Decoders work the same way: `try_decode` succeeds once the writer schema is
+cached (`decoder.prepare(id).await` warms it). On the consumer side the writer
+IDs are not known in advance, so decoding after the poll with the async
+`decode`, as above, is usually simpler.
 
 ## Error handling at the boundary
 

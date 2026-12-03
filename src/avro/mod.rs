@@ -89,6 +89,11 @@ mod schema_set;
 
 use std::sync::Arc;
 
+/// The `apache-avro` version this module is built on, re-exported so that
+/// [`Value`], `to_value` and the derive macros match
+/// exactly — no separate, version-pinned dependency needed.
+pub use apache_avro;
+
 use apache_avro::Schema as AvroSchema;
 use apache_avro::types::Value;
 use bytes::Bytes;
@@ -98,7 +103,7 @@ use self::schema_set::{MAX_REFERENCES, ResolvedAvroSchema, SchemaRole};
 use crate::cache_inner::InMemoryCache;
 use crate::error::{Result, SchemaRegError};
 use crate::resolver::{
-    DEFAULT_MAX_SUBJECT_CACHE_ENTRIES, Framing, SchemaResolution, resolve_schema_key,
+    DEFAULT_MAX_SUBJECT_CACHE_ENTRIES, Framing, SchemaResolution, resolve_subject_schema,
     subject_resolution_cancelled,
 };
 use crate::subject::SubjectNameStrategy;
@@ -188,8 +193,36 @@ async fn collect_reference_closure<C: SchemaRegistryClient>(
 /// Cached subject-resolution entry.
 struct EncoderEntry {
     key: SchemaKey,
-    /// Parsed schema shared with every encode call — no re-parsing per topic.
+    /// The encoder's own schema, which values are checked against.
     avro_schema: Arc<ResolvedAvroSchema>,
+    /// The schema `key` names, when it writes different bytes than
+    /// `avro_schema` — only under [`SchemaResolution::UseLatestVersion`].
+    framed_schema: Option<Arc<ResolvedAvroSchema>>,
+}
+
+impl EncoderEntry {
+    /// Serialise with exactly the schema the frame names.
+    ///
+    /// When that is a newer version, the value is first written with the
+    /// encoder's schema and read back through Avro schema resolution, so added
+    /// fields take their defaults and promotions follow the specification.
+    fn serialize(&self, value: Value) -> Result<Vec<u8>> {
+        let local = self.avro_schema.serialize(value)?;
+        let Some(framed) = &self.framed_schema else {
+            return Ok(local);
+        };
+        let resolved = self
+            .avro_schema
+            .deserialize(&local, Some(framed))
+            .map_err(|e| {
+                SchemaRegError::wire_format(format!(
+                    "the value cannot be written with schema {}, the subject's latest \
+                     version: {e}",
+                    self.key
+                ))
+            })?;
+        framed.serialize(resolved)
+    }
 }
 
 /// Serialises [`apache_avro::types::Value`] (or any `serde::Serialize` type) to
@@ -239,7 +272,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
     async fn resolve_subject(&self, subject: &str) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get_or_fetch(subject.to_string(), || async {
-                let key = resolve_schema_key(
+                let (key, latest) = resolve_subject_schema(
                     &self.registry,
                     self.resolution,
                     self.framing,
@@ -249,12 +282,57 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
                     &self.references,
                 )
                 .await?;
+                let framed_schema = match latest {
+                    Some(latest) => self.parse_latest(&latest).await?,
+                    None => None,
+                };
                 Ok(Arc::new(EncoderEntry {
                     key,
                     avro_schema: Arc::clone(&self.avro_schema),
+                    framed_schema,
                 }))
             })
             .await
+    }
+
+    /// Parse the subject's latest schema with its reference closure; `None`
+    /// when it writes the same bytes as the encoder's own schema.
+    async fn parse_latest(
+        &self,
+        latest: &crate::types::Schema,
+    ) -> Result<Option<Arc<ResolvedAvroSchema>>> {
+        if latest.schema_type != SchemaType::Avro {
+            return Err(SchemaRegError::config(format!(
+                "the latest version of subject '{}' is a {} schema, not Avro",
+                latest.subject.as_deref().unwrap_or("?"),
+                latest.schema_type
+            )));
+        }
+        let mut deps = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        collect_reference_closure(
+            &self.registry,
+            &latest.references,
+            0,
+            &mut visited,
+            &mut deps,
+        )
+        .await?;
+        let parsed = ResolvedAvroSchema::parse(&latest.schema, &deps, SchemaRole::WriterRegistry)?;
+        Ok((!parsed.same_canonical_form(&self.avro_schema)).then(|| Arc::new(parsed)))
+    }
+
+    /// The subject `topic` and `target` map to under the configured strategy.
+    fn subject(&self, topic: &str, target: EncodeTarget) -> Result<String> {
+        self.strategy
+            .subject_name(topic, self.schema_fullname.as_deref(), target)
+    }
+
+    /// The cached entry for `subject`, without ever resolving it.
+    fn cached_entry(&self, subject: String) -> Result<Arc<EncoderEntry>> {
+        self.cache
+            .get(&subject)
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
     }
 
     /// Return the cached identifier for `subject`, if it has been resolved.
@@ -282,6 +360,22 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
         self.cache.invalidate(&subject.to_string());
     }
 
+    /// Resolve the subject for `topic` and `target` now, exactly as the first
+    /// [`encode`](Self::encode) would, and return the identifier it frames with.
+    ///
+    /// Call it at startup: a [`LookupOnly`](SchemaResolution::LookupOnly)
+    /// producer whose schema is not registered fails here rather than on its
+    /// first record, and the synchronous [`try_encode`](Self::try_encode) works
+    /// from then on.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode), minus serialisation.
+    pub async fn prepare(&self, topic: &str, target: EncodeTarget) -> Result<SchemaKey> {
+        let subject = self.subject(topic, target)?;
+        Ok(self.resolve_subject(&subject).await?.key)
+    }
+
     /// Serialise `value` to Confluent-framed Avro bytes.
     ///
     /// # Errors
@@ -290,12 +384,24 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
     /// - The subject cannot be resolved (registry error or configuration error).
     /// - `value` does not conform to the Avro schema.
     pub async fn encode(&self, value: Value, topic: &str, target: EncodeTarget) -> Result<Bytes> {
-        let subject = self
-            .strategy
-            .subject_name(topic, self.schema_fullname.as_deref(), target)?;
+        let subject = self.subject(topic, target)?;
         let entry = self.resolve_subject(&subject).await?;
-        let raw = entry.avro_schema.serialize(value)?;
-        Ok(encode_wire_format(entry.key, &raw))
+        Ok(encode_wire_format(entry.key, &entry.serialize(value)?))
+    }
+
+    /// [`encode`](Self::encode), synchronously, from the subject cache only.
+    ///
+    /// Never calls the registry and never blocks: made for synchronous hooks
+    /// such as a Kafka client's serializer.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaRegError::NotCached`] if the subject was never resolved — call
+    /// [`prepare`](Self::prepare) first — or was invalidated or evicted since;
+    /// otherwise as [`encode`](Self::encode).
+    pub fn try_encode(&self, value: Value, topic: &str, target: EncodeTarget) -> Result<Bytes> {
+        let entry = self.cached_entry(self.subject(topic, target)?)?;
+        Ok(encode_wire_format(entry.key, &entry.serialize(value)?))
     }
 
     /// Serialise `value` with the identifier in a Kafka header instead of in
@@ -315,11 +421,26 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
         topic: &str,
         target: EncodeTarget,
     ) -> Result<HeaderFramed> {
-        let subject = self
-            .strategy
-            .subject_name(topic, self.schema_fullname.as_deref(), target)?;
+        let subject = self.subject(topic, target)?;
         let entry = self.resolve_subject(&subject).await?;
-        let raw = entry.avro_schema.serialize(value)?;
+        let raw = entry.serialize(value)?;
+        Ok(HeaderFramed::new(target, entry.key, None, Bytes::from(raw)))
+    }
+
+    /// [`encode_with_header`](Self::encode_with_header), synchronously, from
+    /// the subject cache only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_with_header(
+        &self,
+        value: Value,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        let entry = self.cached_entry(self.subject(topic, target)?)?;
+        let raw = entry.serialize(value)?;
         Ok(HeaderFramed::new(target, entry.key, None, Bytes::from(raw)))
     }
 
@@ -338,11 +459,59 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
         topic: &str,
         target: EncodeTarget,
     ) -> Result<Bytes> {
-        let av_value = apache_avro::to_value(value).map_err(|e| {
-            SchemaRegError::wire_format(format!("failed to convert value to Avro: {e}"))
-        })?;
-        self.encode(av_value, topic, target).await
+        self.encode(to_avro_value(value)?, topic, target).await
     }
+
+    /// [`encode_with_header`](Self::encode_with_header) for any
+    /// `serde::Serialize` value.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_ser`](Self::encode_ser).
+    pub async fn encode_ser_with_header<T: Serialize>(
+        &self,
+        value: &T,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        self.encode_with_header(to_avro_value(value)?, topic, target)
+            .await
+    }
+
+    /// [`encode_ser_with_header`](Self::encode_ser_with_header), synchronously,
+    /// from the subject cache only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_ser_with_header<T: Serialize>(
+        &self,
+        value: &T,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<HeaderFramed> {
+        self.try_encode_with_header(to_avro_value(value)?, topic, target)
+    }
+
+    /// [`encode_ser`](Self::encode_ser), synchronously, from the subject cache
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_encode`](Self::try_encode).
+    pub fn try_encode_ser<T: Serialize>(
+        &self,
+        value: &T,
+        topic: &str,
+        target: EncodeTarget,
+    ) -> Result<Bytes> {
+        self.try_encode(to_avro_value(value)?, topic, target)
+    }
+}
+
+fn to_avro_value<T: Serialize>(value: &T) -> Result<Value> {
+    apache_avro::to_value(value)
+        .map_err(|e| SchemaRegError::wire_format(format!("failed to convert value to Avro: {e}")))
 }
 
 // ── AvroSchemaEncoderBuilder ──────────────────────────────────────────────
@@ -608,6 +777,13 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
         self.schema_cache
             .get_or_fetch(key, || async move {
                 let registry_schema = self.registry.get_schema_by_key(key).await?;
+                if registry_schema.schema_type != SchemaType::Avro {
+                    return Err(SchemaRegError::wire_format(format!(
+                        "schema {key} is registered as {}, not Avro; this record \
+                         belongs to another decoder",
+                        registry_schema.schema_type
+                    )));
+                }
                 let mut deps = Vec::new();
                 let mut visited = std::collections::HashSet::new();
                 collect_reference_closure(
@@ -626,6 +802,17 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
                 .map(Arc::new)
             })
             .await
+    }
+
+    /// Fetch, resolve and cache the writer schema for `key` now, so that
+    /// [`try_decode`](Self::try_decode) can decode records naming it.
+    ///
+    /// # Errors
+    ///
+    /// The registry's error if the schema or one of its references cannot be
+    /// fetched, or a parse error if it is not valid Avro.
+    pub async fn prepare(&self, key: impl Into<SchemaKey>) -> Result<()> {
+        self.get_avro_schema(key.into()).await.map(drop)
     }
 
     /// Decode an Avro record to a [`Value`].
@@ -647,6 +834,26 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
         writer_schema.deserialize(&unframed.payload, self.reader_schema.as_deref())
     }
 
+    /// [`decode`](Self::decode), synchronously, from the schema cache only.
+    ///
+    /// Never calls the registry and never blocks. A record naming a schema
+    /// this decoder has not seen fails with [`SchemaRegError::NotCached`]; fall
+    /// back to [`decode`](Self::decode) for it, or [`prepare`](Self::prepare)
+    /// the schemas you expect.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaRegError::NotCached`] on a cold schema; otherwise as
+    /// [`decode`](Self::decode).
+    pub fn try_decode(&self, record: impl Into<WireRecord>) -> Result<Value> {
+        let unframed = unframe(&record.into(), false)?;
+        let writer_schema = self
+            .schema_cache
+            .get(&unframed.key)
+            .ok_or_else(|| SchemaRegError::schema_not_cached(unframed.key))?;
+        writer_schema.deserialize(&unframed.payload, self.reader_schema.as_deref())
+    }
+
     /// Decode a Confluent-framed Avro message and deserialise it into `T`.
     ///
     /// Decodes to [`Value`] via [`decode`](Self::decode), then converts using
@@ -660,13 +867,29 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
         &self,
         record: impl Into<WireRecord>,
     ) -> Result<T> {
-        let value = self.decode(record).await?;
-        apache_avro::from_value::<T>(&value).map_err(|e| {
-            SchemaRegError::wire_format(format!(
-                "failed to deserialize Avro value into target type: {e}"
-            ))
-        })
+        from_avro_value(&self.decode(record).await?)
     }
+
+    /// [`decode_de`](Self::decode_de), synchronously, from the schema cache
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_decode`](Self::try_decode).
+    pub fn try_decode_de<T: for<'de> Deserialize<'de>>(
+        &self,
+        record: impl Into<WireRecord>,
+    ) -> Result<T> {
+        from_avro_value(&self.try_decode(record)?)
+    }
+}
+
+fn from_avro_value<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T> {
+    apache_avro::from_value::<T>(value).map_err(|e| {
+        SchemaRegError::wire_format(format!(
+            "failed to deserialize Avro value into target type: {e}"
+        ))
+    })
 }
 
 // ── AvroSchemaDecoderBuilder ──────────────────────────────────────────────

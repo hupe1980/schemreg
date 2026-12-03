@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, SchemaRegError};
+use crate::error::{Result, SchemaRegError, error_code};
 use crate::http::{
     HttpClient, HttpClientConfig, TlsSettings, is_loopback_host, normalize_url, percent_encode,
     reject_embedded_credentials, validate_subject,
@@ -64,12 +64,32 @@ const COMPATIBILITY_RULE: &str = "COMPATIBILITY";
 
 // ── JSON request / response types ─────────────────────────────────────────────
 
-/// Apicurio v3 error body (RFC-7807 problem-detail style).
+/// Which Apicurio identifier the numeric schema ID on the wire names.
+///
+/// Apicurio numbers every stored content (`contentId`) and every artifact
+/// version (`globalId`); identical content registered twice shares one
+/// `contentId`. The two sequences diverge as soon as content repeats, so a
+/// producer and a consumer must agree on the kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ApicurioIdKind {
+    /// `contentId` — **default**, and the default of Apicurio 3's own serdes
+    /// and of its Confluent-compatible API.
+    #[default]
+    ContentId,
+    /// `globalId` — the default of Apicurio 2's serdes
+    /// (`apicurio.registry.use-id=globalId`).
+    GlobalId,
+}
+
+/// An Apicurio problem-details error body.
 #[derive(Deserialize)]
 struct ApicurioError {
     detail: Option<String>,
     title: Option<String>,
     message: Option<String>,
+    /// The server-side exception, e.g. `RuleViolationException`.
+    name: Option<String>,
 }
 
 impl ApicurioError {
@@ -124,6 +144,7 @@ struct CreateArtifactResponse {
 #[serde(rename_all = "camelCase")]
 struct CreateArtifactVersionInfo {
     global_id: i64,
+    content_id: i64,
 }
 
 /// `GET /groups/{g}/artifacts/{a}/versions/{expr}` — the version's identity.
@@ -134,6 +155,7 @@ struct CreateArtifactVersionInfo {
 #[serde(rename_all = "camelCase")]
 struct VersionMetaData {
     global_id: i64,
+    content_id: i64,
     version: Option<serde_json::Value>,
     artifact_type: Option<String>,
     group_id: Option<String>,
@@ -202,6 +224,7 @@ struct VersionSearchResults {
 #[serde(rename_all = "camelCase")]
 struct SearchedVersion {
     global_id: i64,
+    content_id: i64,
     version: Option<serde_json::Value>,
     artifact_type: Option<String>,
     group_id: Option<String>,
@@ -248,6 +271,8 @@ pub struct ApicurioSchemaRegistry {
     auth: ApicurioAuth,
     /// Ask the registry to inline referenced content on every content fetch.
     dereference: bool,
+    /// Which identifier a schema ID names.
+    id_kind: ApicurioIdKind,
 }
 
 impl ApicurioSchemaRegistry {
@@ -257,7 +282,7 @@ impl ApicurioSchemaRegistry {
     /// (e.g. `"http://localhost:8080"`).  The client automatically prepends
     /// `/apis/registry/v3` to all API paths.
     pub fn new(url: impl Into<String>) -> Result<Self> {
-        let url = normalize_url(url.into());
+        let url = normalize_url(url.into())?;
         reject_embedded_credentials(&url)?;
         if url.starts_with("http://") {
             tracing::warn!(
@@ -272,6 +297,7 @@ impl ApicurioSchemaRegistry {
             base_url: url,
             auth: ApicurioAuth::None,
             dereference: false,
+            id_kind: ApicurioIdKind::default(),
         })
     }
 
@@ -375,17 +401,8 @@ impl ApicurioSchemaRegistry {
             .client
             .request("GET", url, &[("Accept", "*/*")], None, auth_str)
             .await?;
-        if resp.status == 404 {
-            let msg = self.parse_error_body(&resp.body);
-            return Err(SchemaRegError::api(40401, msg));
-        }
-        if resp.status == 401 || resp.status == 403 {
-            let msg = self.parse_error_body(&resp.body);
-            return Err(SchemaRegError::auth(resp.status, msg));
-        }
-        if !(200..300).contains(&resp.status as &u16) {
-            let msg = self.parse_error_body(&resp.body);
-            return Err(SchemaRegError::http(resp.status, msg));
+        if !(200..300).contains(&resp.status) {
+            return Err(self.status_error(resp.status, &resp.body));
         }
         Ok(resp)
     }
@@ -466,19 +483,10 @@ impl ApicurioSchemaRegistry {
             .client
             .request("DELETE", url, &[], None, auth_str)
             .await?;
-        if resp.status == 404 {
-            let msg = self.parse_error_body(&resp.body);
-            return Err(SchemaRegError::api(40401, msg));
-        }
-        if resp.status == 401 || resp.status == 403 {
-            let msg = self.parse_error_body(&resp.body);
-            return Err(SchemaRegError::auth(resp.status, msg));
-        }
-        if resp.status == 204 || (200..300).contains(&resp.status) {
+        if (200..300).contains(&resp.status) {
             return Ok(());
         }
-        let msg = self.parse_error_body(&resp.body);
-        Err(SchemaRegError::http(resp.status, msg))
+        Err(self.status_error(resp.status, &resp.body))
     }
 
     fn handle_json_response<T: serde::de::DeserializeOwned>(
@@ -492,12 +500,34 @@ impl ApicurioSchemaRegistry {
                 SchemaRegError::invalid_state(format!("failed to parse Apicurio response: {e}"))
             });
         }
+        Err(self.status_error(status, body))
+    }
+
+    /// Classify an error response.
+    ///
+    /// Apicurio reports a rule violation as `RuleViolationException` — HTTP 400
+    /// on Registry 3.3 — whose detail separates a compatibility failure
+    /// ("Incompatible artifact") from a validity one.
+    fn status_error(&self, status: u16, body: &[u8]) -> SchemaRegError {
+        let problem = serde_json::from_slice::<ApicurioError>(body).ok();
+        let rule_violation = problem
+            .as_ref()
+            .and_then(|p| p.name.as_deref())
+            .is_some_and(|name| name.contains("RuleViolation"));
         let msg = self.parse_error_body(body);
         match status {
-            401 | 403 => Err(SchemaRegError::auth(status, msg)),
-            404 => Err(SchemaRegError::api(40401, msg)),
-            409 => Err(SchemaRegError::api(40902, msg)),
-            _ => Err(SchemaRegError::http(status, msg)),
+            401 | 403 => SchemaRegError::auth(status, msg),
+            _ if rule_violation => {
+                let code = if msg.contains("ncompatib") {
+                    error_code::INCOMPATIBLE_SCHEMA
+                } else {
+                    error_code::INVALID_SCHEMA
+                };
+                SchemaRegError::api_with_status(status, code, msg)
+            }
+            404 => SchemaRegError::api_with_status(status, error_code::SUBJECT_NOT_FOUND, msg),
+            409 => SchemaRegError::api_with_status(status, 40902, msg),
+            _ => SchemaRegError::http(status, msg),
         }
     }
 
@@ -543,6 +573,48 @@ impl ApicurioSchemaRegistry {
         }))
     }
 
+    /// Fetch a schema by `contentId`.
+    ///
+    /// `/ids/contentIds/{id}` returns the text with no artifact type (Registry
+    /// 3.3 sets no `X-Registry-ArtifactType` there), so the type comes from a
+    /// version that holds this content. Content can be shared by many
+    /// versions, so subject and version stay `None`.
+    async fn schema_by_content_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
+        let found: VersionSearchResults = self
+            .get_json(&self.api_url(&format!(
+                "/search/versions?contentId={}&limit=1",
+                id.as_u32()
+            )))
+            .await?;
+        let Some(hit) = found.versions.into_iter().next() else {
+            return Err(SchemaRegError::api(
+                error_code::SCHEMA_NOT_FOUND,
+                format!("no Apicurio content with ID {id}"),
+            ));
+        };
+        let resp = self
+            .get_content(&self.api_url(&format!(
+                "/ids/contentIds/{}{}",
+                id.as_u32(),
+                self.dereference_param('?')
+            )))
+            .await?;
+        Ok(Arc::new(Schema {
+            id: Some(id),
+            guid: None,
+            schema_type: hit
+                .artifact_type
+                .as_deref()
+                .map(str::parse::<SchemaType>)
+                .transpose()?
+                .unwrap_or(SchemaType::Avro),
+            schema: Self::content_as_utf8(&resp)?.into(),
+            version: None,
+            subject: None,
+            references: Vec::new(),
+        }))
+    }
+
     /// The artifact type from `X-Registry-ArtifactType`, defaulting to Avro.
     ///
     /// Avro is Apicurio's own default artifact type, so it is the right guess
@@ -561,20 +633,23 @@ impl ApicurioSchemaRegistry {
         })
     }
 
-    /// Convert an Apicurio `globalId` into a [`SchemaId`].
+    /// The [`SchemaId`] for a version, in the configured [`ApicurioIdKind`].
     ///
-    /// Apicurio numbers global IDs as `int64` while the Confluent wire format
-    /// carries a `u32`, so a registry that has outgrown 4 billion versions
-    /// cannot be framed at all. Failing loudly beats truncating into a valid
-    /// ID that points at a different schema.
-    fn global_id_to_schema_id(global_id: i64) -> Result<SchemaId> {
-        if global_id < 0 || global_id > i64::from(u32::MAX) {
-            return Err(SchemaRegError::invalid_state(format!(
-                "Apicurio global_id {global_id} is outside the u32 range the \
-                 Confluent wire format can carry"
-            )));
-        }
-        Ok(SchemaId::from(global_id as u32))
+    /// Apicurio numbers IDs as `int64` while the Confluent wire format carries
+    /// a `u32`, so a registry that has outgrown 4 billion of them cannot be
+    /// framed at all. Failing loudly beats truncating into a valid ID that
+    /// points at a different schema.
+    fn schema_id(&self, global_id: i64, content_id: i64) -> Result<SchemaId> {
+        let (raw, kind) = match self.id_kind {
+            ApicurioIdKind::ContentId => (content_id, "contentId"),
+            ApicurioIdKind::GlobalId => (global_id, "globalId"),
+        };
+        u32::try_from(raw).map(SchemaId::from).map_err(|_| {
+            SchemaRegError::invalid_state(format!(
+                "Apicurio {kind} {raw} is outside the u32 range the Confluent wire \
+                 format can carry"
+            ))
+        })
     }
 
     /// Resolve a version expression for the `/versions/{expr}` routes.
@@ -589,17 +664,12 @@ impl ApicurioSchemaRegistry {
         }
     }
 
-    /// Fetch one version's metadata and content, and combine them.
+    /// Fetch one version's metadata, then the content of that concrete version.
     ///
-    /// Two round-trips, deliberately: `/versions/{expr}/content` returns the
-    /// schema text and *nothing else* — Registry v3 removed the
-    /// `X-Registry-GlobalId` / `-Version` / `-ArtifactId` headers that v2 set.
-    /// Reading identity from that response is therefore impossible, and the
-    /// alternative to a second request is inventing a schema ID, which a
-    /// producer would then frame real records with.
-    ///
-    /// Neither call is on a cached path: `get_latest_schema` must always hit
-    /// the backend anyway, since a newer version can appear at any moment.
+    /// Registry v3 content responses carry no identity headers, so identity
+    /// comes from metadata. The content is then read by the metadata's
+    /// `globalId`, never by a second `branch=latest` that a concurrent
+    /// registration could move: the ID and the text always belong together.
     async fn version_schema(
         &self,
         artifact: &ArtifactId,
@@ -617,7 +687,8 @@ impl ApicurioSchemaRegistry {
 
         let content = self
             .get_content(&self.api_url(&format!(
-                "/groups/{group}/artifacts/{name}/versions/{expression}/content{}",
+                "/ids/globalIds/{}{}",
+                meta.global_id,
                 self.dereference_param('?')
             )))
             .await?;
@@ -637,7 +708,7 @@ impl ApicurioSchemaRegistry {
         };
 
         Ok(Arc::new(Schema {
-            id: Some(Self::global_id_to_schema_id(meta.global_id)?),
+            id: Some(self.schema_id(meta.global_id, meta.content_id)?),
             guid: None,
             schema_type,
             schema: Self::content_as_utf8(&content)?.into(),
@@ -676,14 +747,14 @@ impl ApicurioSchemaRegistry {
     /// Retrieve the latest schema for the artifact identified by `subject`.
     ///
     /// Subject is parsed as `"{group}/{artifact}"` or `"{artifact}"` (default group).
-    pub async fn get_latest_schema_impl(&self, subject: &str) -> Result<Arc<Schema>> {
+    async fn get_latest_schema_impl(&self, subject: &str) -> Result<Arc<Schema>> {
         let artifact_id = Self::artifact_id(subject)?;
         self.version_schema(&artifact_id, LATEST_VERSION_EXPRESSION, subject)
             .await
     }
 
     /// Retrieve a specific version of the artifact.
-    pub async fn get_schema_by_version_impl(
+    async fn get_schema_by_version_impl(
         &self,
         subject: &str,
         version: SchemaVersion,
@@ -698,7 +769,7 @@ impl ApicurioSchemaRegistry {
     ///
     /// Uses `ifExists=FIND_OR_CREATE_VERSION` so the operation is idempotent:
     /// if the same content is already registered, the existing version is returned.
-    pub async fn register_schema_impl(
+    async fn register_schema_impl(
         &self,
         subject: &str,
         schema: &str,
@@ -727,11 +798,11 @@ impl ApicurioSchemaRegistry {
             SchemaRegError::invalid_state(format!("failed to serialise Apicurio request: {e}"))
         })?;
         let result: CreateArtifactResponse = self.post_json(&url, &body).await?;
-        Self::global_id_to_schema_id(result.version.global_id)
+        self.schema_id(result.version.global_id, result.version.content_id)
     }
 
     /// Check compatibility of a schema against the latest version of the artifact.
-    pub async fn check_compatibility_impl(
+    async fn check_compatibility_impl(
         &self,
         subject: &str,
         schema: &str,
@@ -796,13 +867,7 @@ impl ApicurioSchemaRegistry {
         if (200..300).contains(&resp.status) {
             return Ok(());
         }
-        let msg = self.parse_error_body(&resp.body);
-        Err(match resp.status {
-            401 | 403 => SchemaRegError::auth(resp.status, msg),
-            404 => SchemaRegError::api(40401, msg),
-            409 => SchemaRegError::api(40902, msg),
-            _ => SchemaRegError::http(resp.status, msg),
-        })
+        Err(self.status_error(resp.status, &resp.body))
     }
 
     /// Look up an already-registered schema **without registering it**.
@@ -823,7 +888,7 @@ impl ApicurioSchemaRegistry {
     /// its idempotent `FIND_OR_CREATE_VERSION` remains the reliable route.
     ///
     /// [apicurio-registry#6142]: https://github.com/Apicurio/apicurio-registry/issues/6142
-    pub async fn lookup_schema_impl(
+    async fn lookup_schema_impl(
         &self,
         subject: &str,
         schema: &str,
@@ -864,7 +929,7 @@ impl ApicurioSchemaRegistry {
         };
 
         Ok(Some(Arc::new(Schema {
-            id: Some(Self::global_id_to_schema_id(hit.global_id)?),
+            id: Some(self.schema_id(hit.global_id, hit.content_id)?),
             guid: None,
             schema_type,
             // The search was not canonicalised, so a hit means the registry
@@ -1021,13 +1086,18 @@ impl fmt::Debug for ApicurioSchemaRegistry {
 
 impl SchemaRegistryClient for ApicurioSchemaRegistry {
     async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-        let url = self.api_url(&format!(
-            "/ids/globalIds/{}?returnArtifactType=true{}",
-            id.as_u32(),
-            self.dereference_param('&')
-        ));
-        let resp = self.get_content(&url).await?;
-        self.schema_from_global_id_response(resp, id)
+        match self.id_kind {
+            ApicurioIdKind::GlobalId => {
+                let url = self.api_url(&format!(
+                    "/ids/globalIds/{}?returnArtifactType=true{}",
+                    id.as_u32(),
+                    self.dereference_param('&')
+                ));
+                let resp = self.get_content(&url).await?;
+                self.schema_from_global_id_response(resp, id)
+            }
+            ApicurioIdKind::ContentId => self.schema_by_content_id(id).await,
+        }
     }
 
     async fn get_latest_schema(&self, subject: &str) -> Result<Arc<Schema>> {
@@ -1197,6 +1267,7 @@ pub struct ApicurioSchemaRegistryBuilder {
     max_concurrent_requests: Option<usize>,
     /// Ask the registry to inline referenced content on every content fetch.
     dereference: bool,
+    id_kind: ApicurioIdKind,
 }
 
 impl Default for ApicurioSchemaRegistryBuilder {
@@ -1211,6 +1282,7 @@ impl Default for ApicurioSchemaRegistryBuilder {
             retry_policy: RetryPolicy::default(),
             max_concurrent_requests: None,
             dereference: false,
+            id_kind: ApicurioIdKind::default(),
         }
     }
 }
@@ -1237,6 +1309,17 @@ impl ApicurioSchemaRegistryBuilder {
     /// Applies to both `get_schema_by_id` and the subject-addressed lookups.
     pub fn dereference_references(mut self, dereference: bool) -> Self {
         self.dereference = dereference;
+        self
+    }
+
+    /// Choose which Apicurio identifier schema IDs name (default:
+    /// [`ApicurioIdKind::ContentId`], as Apicurio 3's serdes write).
+    ///
+    /// Set [`ApicurioIdKind::GlobalId`] to read records written by Apicurio 2
+    /// serdes on their defaults, or by producers configured with
+    /// `apicurio.registry.use-id=globalId`.
+    pub fn id_kind(mut self, kind: ApicurioIdKind) -> Self {
+        self.id_kind = kind;
         self
     }
 
@@ -1395,7 +1478,7 @@ impl ApicurioSchemaRegistryBuilder {
         let raw_url = self.url.ok_or_else(|| {
             SchemaRegError::config("ApicurioSchemaRegistryBuilder: URL is required")
         })?;
-        let url = normalize_url(raw_url);
+        let url = normalize_url(raw_url)?;
         reject_embedded_credentials(&url)?;
         // Match the Confluent client: cleartext credentials are a hard error
         // off-loopback, a warning on it.
@@ -1426,6 +1509,7 @@ impl ApicurioSchemaRegistryBuilder {
             base_url: url,
             auth: self.auth,
             dereference: self.dereference,
+            id_kind: self.id_kind,
         })
     }
 }
@@ -1507,6 +1591,7 @@ mod tests {
                 token: zeroize::Zeroizing::new("secret".to_string()),
             },
             dereference: false,
+            id_kind: ApicurioIdKind::default(),
         };
         let dbg = format!("{registry:?}");
         assert!(dbg.contains("bearer(***)"));
@@ -1516,11 +1601,11 @@ mod tests {
     #[test]
     fn test_normalize_url_strips_trailing_slash() {
         assert_eq!(
-            normalize_url("http://localhost:8080/".to_string()),
+            normalize_url("http://localhost:8080/".to_string()).unwrap(),
             "http://localhost:8080"
         );
         assert_eq!(
-            normalize_url("http://localhost:8080".to_string()),
+            normalize_url("http://localhost:8080".to_string()).unwrap(),
             "http://localhost:8080"
         );
     }

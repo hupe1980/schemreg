@@ -689,3 +689,59 @@ async fn max_concurrent_requests_serialises_outbound_calls() {
         started.elapsed()
     );
 }
+
+// ── Classification of JSON error bodies ───────────────────────────────────
+
+/// Confluent's REST layer reports generic failures with the HTTP status as the
+/// error code. The body parsing must not erase the status: a 500 is an outage
+/// and a 404 is "not found", whatever the JSON says.
+#[tokio::test]
+async fn a_json_error_body_keeps_its_http_status_classification() {
+    let server = MockServer::start().await;
+    for (id, status, body) in [
+        (
+            1u32,
+            500u16,
+            r#"{"error_code":500,"message":"Internal Server Error"}"#,
+        ),
+        (
+            2,
+            429,
+            r#"{"error_code":429,"message":"Too Many Requests"}"#,
+        ),
+        (
+            3,
+            404,
+            r#"{"error_code":404,"message":"HTTP 404 Not Found"}"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/schemas/ids/{id}")))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_raw(body.as_bytes(), SR_CONTENT_TYPE),
+            )
+            .mount(&server)
+            .await;
+    }
+    let client = client_for(&server, RetryPolicy::none());
+
+    let outage = client
+        .get_schema_by_id(SchemaId::from(1u32))
+        .await
+        .unwrap_err();
+    assert!(outage.is_retryable(), "{outage:?}");
+    assert_eq!(outage.status(), Some(500));
+
+    let throttled = client
+        .get_schema_by_id(SchemaId::from(2u32))
+        .await
+        .unwrap_err();
+    assert!(throttled.is_retryable(), "{throttled:?}");
+
+    let missing = client
+        .get_schema_by_id(SchemaId::from(3u32))
+        .await
+        .unwrap_err();
+    assert!(missing.is_not_found(), "{missing:?}");
+    assert!(!missing.is_retryable(), "{missing:?}");
+}

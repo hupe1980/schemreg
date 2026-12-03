@@ -87,11 +87,12 @@ on Karapace.
 | Predicate | True for |
 |---|---|
 | `is_not_found` | Error codes 40401/40402/40403, **and** a bare HTTP 404 from a proxy or a registry without the route |
-| `is_incompatible` | 40901 — well-formed, but the subject's policy forbids the change |
+| `is_incompatible` | 40901, or Apicurio's `RuleViolationException` for a compatibility rule — well-formed, but the subject's policy forbids the change |
 | `is_invalid_schema` | 42201, 42209 — malformed, or over the registry's size limit |
 | `is_auth_error` | HTTP 401 / 403 |
 | `is_tls_error` | The TLS handshake was refused: unknown CA, no shared version, rejected client certificate |
-| `is_retryable` | Transport (not TLS), 429, 5xx, and the registry's `5xxxx` range |
+| `is_retryable` | Transport (not TLS), HTTP 429 and 5xx whatever the JSON body says, and the registry's `5xxxx` range |
+| `is_not_cached` | A synchronous `try_` method found its subject or schema cold — call `prepare` first |
 | `is_not_supported` | The backend does not implement that operation |
 
 `is_incompatible` and `is_invalid_schema` are deliberately distinct: a schema

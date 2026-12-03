@@ -17,7 +17,6 @@ use crate::traits::{DynSchemaRegistryClient, PayloadDecoder};
 use crate::types::{EncodeTarget, Schema, SchemaType};
 use crate::wire::{SchemaIdPlacement, WireRecord, detect_wire_format, locate};
 
-#[cfg(feature = "glue")]
 use crate::glue::{DynGlueSchemaRegistryClient, GlueDataFormat, GlueSchema};
 
 // ── Schema format ─────────────────────────────────────────────────────────
@@ -46,7 +45,6 @@ impl From<SchemaType> for SchemaFormat {
     }
 }
 
-#[cfg(feature = "glue")]
 impl From<GlueDataFormat> for SchemaFormat {
     fn from(f: GlueDataFormat) -> Self {
         match f {
@@ -66,7 +64,6 @@ pub enum SchemaMetadata {
     /// Schema fetched from a Confluent-compatible registry.
     Confluent(Arc<Schema>),
     /// Schema fetched from an AWS Glue Schema Registry.
-    #[cfg(feature = "glue")]
     Glue(Arc<GlueSchema>),
 }
 
@@ -75,7 +72,6 @@ impl SchemaMetadata {
     pub fn schema_format(&self) -> SchemaFormat {
         match self {
             Self::Confluent(s) => SchemaFormat::from(s.schema_type),
-            #[cfg(feature = "glue")]
             Self::Glue(g) => SchemaFormat::from(g.data_format),
         }
     }
@@ -136,20 +132,20 @@ pub struct DecodedMessage {
 #[derive(Clone)]
 pub struct WireFormatDecoder {
     confluent: Option<Arc<dyn DynSchemaRegistryClient>>,
-    #[cfg(feature = "glue")]
     glue: Option<Arc<dyn DynGlueSchemaRegistryClient>>,
 }
 
 impl WireFormatDecoder {
-    /// Create an empty decoder (no registry backends configured).
+    /// Create a decoder with no registry backend; attach one with
+    /// [`with_confluent`](Self::with_confluent) or [`with_glue`](Self::with_glue).
     ///
-    /// Decoded messages will still have the wire header stripped but
-    /// `schema_metadata` will be `None` and format will be inferred from the
-    /// wire header type or `Unknown`.
+    /// A record in a framing whose backend is missing fails with
+    /// [`SchemaRegError::InvalidState`]: a Confluent frame cannot be stripped
+    /// without its schema, which says whether a Protobuf message-index follows
+    /// the prefix. Records with no recognised framing pass through unchanged.
     pub fn new() -> Self {
         Self {
             confluent: None,
-            #[cfg(feature = "glue")]
             glue: None,
         }
     }
@@ -166,8 +162,8 @@ impl WireFormatDecoder {
 
     /// Convenience constructor: create a decoder backed by a single Glue registry.
     ///
-    /// Requires the `glue` feature.
-    #[cfg(feature = "glue")]
+    /// Any [`GlueSchemaRegistryClient`](crate::GlueSchemaRegistryClient) works;
+    /// the `glue` feature adds the AWS SDK client and ZLIB decompression.
     pub fn glue(registry: impl crate::glue::GlueSchemaRegistryClient + 'static) -> Self {
         Self::new().with_glue(registry)
     }
@@ -182,9 +178,6 @@ impl WireFormatDecoder {
     }
 
     /// Attach (or replace) the Glue registry backend.
-    ///
-    /// Requires the `glue` feature.
-    #[cfg(feature = "glue")]
     pub fn with_glue(
         mut self,
         registry: impl crate::glue::GlueSchemaRegistryClient + 'static,
@@ -212,7 +205,6 @@ impl WireFormatDecoder {
         match detect_wire_format(&data) {
             DetectedWireFormat::Confluent { .. } => self.decode_confluent(&record).await,
 
-            #[cfg(feature = "glue")]
             DetectedWireFormat::Glue {
                 version_id,
                 compression,
@@ -225,12 +217,18 @@ impl WireFormatDecoder {
                 };
 
                 // Decompress according to the compression byte in the header.
-                let raw = &data[payload_offset..];
                 let payload = match compression {
                     crate::glue::GlueCompression::None => data.slice(payload_offset..),
+                    #[cfg(feature = "glue")]
                     crate::glue::GlueCompression::Zlib => {
-                        let decompressed = crate::glue::decompress_zlib(raw)?;
-                        bytes::Bytes::from(decompressed)
+                        bytes::Bytes::from(crate::glue::decompress_zlib(&data[payload_offset..])?)
+                    }
+                    #[cfg(not(feature = "glue"))]
+                    crate::glue::GlueCompression::Zlib => {
+                        return Err(SchemaRegError::not_supported(
+                            "ZLIB-compressed Glue record received, but schemreg was compiled \
+                             without the `glue` feature, which provides decompression",
+                        ));
                     }
                 };
 
@@ -245,11 +243,6 @@ impl WireFormatDecoder {
                     placement: None,
                 })
             }
-
-            #[cfg(not(feature = "glue"))]
-            DetectedWireFormat::Glue { .. } => Err(SchemaRegError::not_supported(
-                "Glue-framed message received but schemreg was compiled without the `glue` feature",
-            )),
 
             // Malformed headers are treated as unknown / passthrough so that
             // non-schema-registry payloads that happen to start with the magic byte
@@ -306,7 +299,6 @@ impl fmt::Debug for WireFormatDecoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("WireFormatDecoder");
         s.field("confluent", &self.confluent.is_some());
-        #[cfg(feature = "glue")]
         s.field("glue", &self.glue.is_some());
         s.finish()
     }

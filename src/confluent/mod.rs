@@ -181,7 +181,7 @@ pub struct ConfluentSchemaRegistry {
 impl ConfluentSchemaRegistry {
     /// Create a client with the given registry URL and no authentication.
     pub fn new(url: impl Into<String>) -> Result<Self> {
-        let url = normalize_url(url.into());
+        let url = normalize_url(url.into())?;
         reject_embedded_credentials(&url)?;
         if url.starts_with("http://") {
             tracing::warn!(
@@ -494,7 +494,7 @@ impl ConfluentSchemaRegistry {
                 .unwrap_or_else(|_| format!("HTTP {status}"));
             SchemaRegError::auth(status, message)
         } else if let Ok(err) = serde_json::from_slice::<ErrorResponse>(body) {
-            SchemaRegError::api(err.error_code, err.message)
+            SchemaRegError::api_with_status(status, err.error_code, err.message)
         } else {
             let body_str = String::from_utf8_lossy(body);
             let preview = sanitized_error_body_preview(&body_str);
@@ -992,10 +992,10 @@ impl ConfluentSchemaRegistryBuilder {
 
     /// Build the [`ConfluentSchemaRegistry`] client.
     pub fn build(self) -> Result<ConfluentSchemaRegistry> {
-        let url = self
-            .url
-            .ok_or_else(|| SchemaRegError::config("schema registry URL is required"))?;
-
+        let url = normalize_url(
+            self.url
+                .ok_or_else(|| SchemaRegError::config("schema registry URL is required"))?,
+        )?;
         reject_embedded_credentials(&url)?;
 
         // Cleartext credentials may not cross a network. Loopback is exempt:
@@ -1031,7 +1031,7 @@ impl ConfluentSchemaRegistryBuilder {
 
         Ok(ConfluentSchemaRegistry {
             client,
-            base_url: normalize_url(url),
+            base_url: url,
             auth: self.auth,
             normalize: self.normalize,
         })

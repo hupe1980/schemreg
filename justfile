@@ -91,6 +91,9 @@ examples:
       echo "── example $name"
       cargo run -q --all-features --example "$name"
     done
+    # A nested package: krafka needs a newer toolchain than the crate's MSRV.
+    echo "── example krafka"
+    cargo run -q --manifest-path examples/krafka/Cargo.toml --target-dir target
 
 # The whole suite with every feature — the cross-platform and beta CI jobs.
 test-all-features:

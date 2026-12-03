@@ -198,6 +198,14 @@ for record in consumer.poll(Duration::from_secs(1)).await? {
 }
 ```
 
+Inside a synchronous serializer hook, resolve the subject once at startup and
+frame with the cache-only `try_` methods — no registry round-trip per record:
+
+```rust,ignore
+encoder.prepare("orders", EncodeTarget::Value).await?;             // startup
+let framed = encoder.try_encode_ser(&order, "orders", EncodeTarget::Value)?; // in the hook
+```
+
 → [Kafka integration — producing, consuming, header framing, error mapping](https://hupe1980.github.io/schemreg/docs/kafka-integration/)
 
 ## 📖 Examples
@@ -213,6 +221,7 @@ of them are executed in CI.
 | [`protobuf_wire_format`](examples/protobuf_wire_format.rs) | 🧬 Message-index framing, with hex dumps |
 | [`protobuf_roundtrip`](examples/protobuf_roundtrip.rs) | 🧬 Descriptor-derived paths and wrong-type rejection |
 | [`avro_roundtrip`](examples/avro_roundtrip.rs) | 🪶 Avro encode → framing → decode, plus serde |
+| [`krafka`](examples/krafka/src/main.rs) | 🔌 A krafka `Serializer` over `prepare` + `try_encode_ser` |
 | [`avro_references`](examples/avro_references.rs) | 🔗 Cross-subject references on the writer *and* reader side |
 | [`json_roundtrip`](examples/json_roundtrip.rs) | 📋 JSON Schema validation on encode and decode |
 | [`glue_roundtrip`](examples/glue_roundtrip.rs) | ☁️ Glue framing, with and without ZLIB |
@@ -230,6 +239,7 @@ cargo run --example schema_resolution --features confluent
 | [hupe1980.github.io/schemreg](https://hupe1980.github.io/schemreg/) | Guides: wire formats, producers, codecs, Kafka integration, caching, backends, resilience, security, performance, testing |
 | [docs.rs/schemreg](https://docs.rs/schemreg) | API reference |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes and breaking changes |
+| [Migrating to 0.8](https://hupe1980.github.io/schemreg/docs/migrating-0-8/) | Upgrading from 0.7.x |
 | [Migrating to 0.7](https://hupe1980.github.io/schemreg/docs/migrating-0-7/) | Upgrading from 0.6.x |
 | [Migrating to 0.6](https://hupe1980.github.io/schemreg/docs/migrating-0-6/) | Upgrading from 0.5.x |
 | [Migrating to 0.5](https://hupe1980.github.io/schemreg/docs/migrating-0-5/) | Upgrading from 0.4.x |

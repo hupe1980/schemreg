@@ -98,7 +98,9 @@
 //!   exactly one backend request; the rest wait on a channel and are woken with
 //!   the shared result — including when the leader task is aborted.
 //! - **No blocking.** There are no sync shims, no `block_on`, and no owned
-//!   runtime. Every I/O entry point is `async fn` and `Send`.
+//!   runtime. Every I/O entry point is `async fn` and `Send`; the synchronous
+//!   `try_` methods only read caches and fail with
+//!   [`NotCached`](SchemaRegError::NotCached) when cold.
 //! - **Nothing is invented.** A field the registry did not report is `None`,
 //!   never a plausible-looking default: [`Schema::id`] is `None` for a
 //!   GUID-addressed lookup, because `GET /schemas/guids/{guid}` returns no
@@ -272,7 +274,7 @@ pub use confluent::{
 };
 
 #[cfg(feature = "apicurio")]
-pub use apicurio::{ApicurioSchemaRegistry, ApicurioSchemaRegistryBuilder};
+pub use apicurio::{ApicurioIdKind, ApicurioSchemaRegistry, ApicurioSchemaRegistryBuilder};
 
 #[cfg(feature = "avro")]
 pub use avro::{

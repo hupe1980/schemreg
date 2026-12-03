@@ -63,7 +63,10 @@ impl SchemaRegistryClient for MockRegistry {
             .get(&id)
             .map(|s| Arc::new(s.clone()))
             .ok_or_else(|| {
-                schemreg::SchemaRegError::invalid_state(format!("schema {id} not found"))
+                schemreg::SchemaRegError::api(
+                    schemreg::error::error_code::SCHEMA_NOT_FOUND,
+                    format!("schema {id} not found"),
+                )
             })
     }
 
@@ -392,6 +395,21 @@ async fn any_schema_cache_trait_object() {
 
     dyn_cache.invalidate(SchemaId::from(1u32));
     assert!(dyn_cache.cache_is_empty());
+}
+
+/// The object-safe `warm_cache` returns one of the per-ID errors, so a caller
+/// can still tell "does not exist" from "try again".
+#[tokio::test]
+async fn any_schema_cache_warm_cache_keeps_the_error_kind() {
+    let cached = CachedSchemaRegistry::new(MockRegistry::with_schemas([(1, avro_schema(1))]));
+    let dyn_cache: &dyn AnySchemaCache<Id = SchemaId> = &cached;
+
+    let err = dyn_cache
+        .warm_cache(&[SchemaId::from(1u32), SchemaId::from(2u32)])
+        .await
+        .expect_err("ID 2 does not exist");
+    assert!(err.is_not_found(), "{err}");
+    assert_eq!(dyn_cache.cache_len(), 1, "the ID that loaded stays cached");
 }
 
 // ── SchemaRegistryClient trait delegation ────────────────────────────────
