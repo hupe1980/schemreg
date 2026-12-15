@@ -29,12 +29,16 @@ class Controls(unittest.TestCase):
 
     def test_fuzz_failure_hides_corpus(self):
         with tempfile.TemporaryDirectory() as work:
+            rustc = Path(work) / "rustc"
+            rustc.write_text("#!/bin/sh\necho x86_64-unknown-linux-gnu\n")
+            rustc.chmod(0o700)
             cargo = Path(work) / "cargo"
             cargo.write_text("""#!/bin/sh
 case "$*" in
     *--version) echo cargo-fuzz 0.13.2 ;;
     *metadata*) exit 0 ;;
-    *) echo private-marker >&2; exit 77 ;;
+    *"--target x86_64-unknown-linux-gnu"*) echo private-marker >&2; exit 77 ;;
+    *) exit 0 ;;
 esac
 """)
             cargo.chmod(0o700)
