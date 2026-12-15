@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.7", features = ["protobuf"] }
+//! schemreg = { version = "0.9", features = ["protobuf"] }
 //! ```
 //!
 //! # Why this module exists

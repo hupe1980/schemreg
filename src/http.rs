@@ -133,6 +133,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// options are needed so call sites only need to set the fields they care about.
 #[derive(Default)]
 pub(crate) struct HttpClientConfig {
+    pub provider: Option<Box<crate::TokenProvider>>,
     /// Request timeout (applies to the entire request including redirect follows).
     pub timeout: Option<Duration>,
     /// Connection timeout (TCP handshake + TLS negotiation only).
@@ -249,6 +250,7 @@ impl TlsSettings {
 /// Backed by [`reqwest::Client`], which provides connection pooling, automatic
 /// redirect following, TLS via rustls, and configurable request timeouts.
 pub(crate) struct HttpClient {
+    provider: Option<Box<crate::TokenProvider>>,
     client: Client,
     retry_policy: RetryPolicy,
     /// Permits gating outbound requests, when a ceiling was configured.
@@ -274,7 +276,11 @@ impl HttpClient {
             // misconfigured proxy loop from burning the request timeout.
             // reqwest additionally strips `Authorization` on cross-origin
             // redirects, so credentials do not follow a hostile `Location`.
-            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+            .redirect(if config.provider.is_some() {
+                reqwest::redirect::Policy::none()
+            } else {
+                reqwest::redirect::Policy::limited(MAX_REDIRECTS)
+            });
         if let Some(t) = config.timeout {
             builder = builder.timeout(t);
         }
@@ -294,6 +300,7 @@ impl HttpClient {
             .map(|n| Arc::new(Semaphore::new(n)));
         Ok(Self {
             client,
+            provider: config.provider,
             retry_policy: config.retry_policy,
             concurrency,
         })
@@ -394,9 +401,7 @@ impl HttpClient {
         for (name, value) in extra_headers {
             builder = builder.header(*name, *value);
         }
-        if let Some(auth) = auth_header {
-            builder = builder.header("Authorization", auth);
-        }
+
         if let Some(b) = body {
             if b.len() > MAX_REQUEST_BODY_BYTES {
                 return Err(SchemaRegError::config(format!(
@@ -409,6 +414,14 @@ impl HttpClient {
             builder = builder.body(Bytes::copy_from_slice(b));
         }
 
+        if let Some(provider) = &self.provider {
+            builder = provider.authorize(builder).await?;
+        } else if let Some(auth) = auth_header {
+            let mut value = reqwest::header::HeaderValue::from_str(auth)
+                .map_err(|_| SchemaRegError::config("invalid authorization header"))?;
+            value.set_sensitive(true);
+            builder = builder.header(reqwest::header::AUTHORIZATION, value);
+        }
         let response = builder.send().await.map_err(classify_transport)?;
 
         let status = response.status().as_u16();

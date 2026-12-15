@@ -6,25 +6,12 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#-license)
 [![MSRV: 1.94.1](https://img.shields.io/badge/MSRV-1.94.1-blue.svg)](https://releases.rs/docs/1.94.1/)
 
-**Kafka wire formats, exactly.** An async Rust schema-registry client for
-**Confluent Schema Registry** (and Karapace, Redpanda), **Apicurio Registry v3**,
-and **AWS Glue Schema Registry**, with Avro, JSON Schema, and Protobuf codecs.
+**schemreg is an async Rust schema registry client for Kafka.** Encode and
+decode Avro, JSON Schema and Protobuf records with Confluent or Apicurio.
+Use the AWS Glue client for schema versions and Glue framing.
 
-📖 **[Guides and documentation →](https://hupe1980.github.io/schemreg/)** ·
-[API reference](https://docs.rs/schemreg) ·
-[Changelog](CHANGELOG.md)
-
----
-
-- ⚡ **Zero-copy framing** — Confluent **v0** (schema ID) *and* **v1** (schema GUID), Protobuf message-index, Glue 18-byte header. Decoding costs ~5 ns regardless of payload size.
-- 📬 **Schema IDs in Kafka headers** (`__key_schema_id` / `__value_schema_id`), the placement Confluent Platform 8 introduced — written by every encoder, read **header-first** by every decoder, exactly like Confluent's own deserializers.
-- 🔐 **Read-only producers** — `SchemaResolution::LookupOnly` frames records without ever writing to the registry. The setting the Java serdes spell `auto.register.schemas=false`.
-- ✅ **Verified against the official serializers**, not just against itself — v0, v1 *and* header-mode bytes from `confluent-kafka-python` 2.16.1 on Confluent Platform 8.4, every Protobuf index shape, decoded *and* re-encoded byte-identically ([conformance harness](conformance/README.md)).
-- 🛡️ **Modern TLS, one crypto provider** — rustls on aws-lc-rs with post-quantum key exchange (X25519MLKEM768) negotiated by default, the OS trust store, and no OpenSSL. A refused handshake is `is_tls_error()`, never retried.
-- 🚀 **Bounded caching** with thundering-herd coalescing and cancellation safety. No unbounded map on any message-driven path.
-- 🧬 **Protobuf message-index paths derived from the descriptor**, so they cannot drift from the `.proto`.
-- 🔗 **Schema references resolved transitively**, for both Avro and JSON Schema — writer *and* reader schemas, in any dependency order.
-- 🔌 **Pluggable backend** via the `SchemaRegistryClient` trait, usable generically *and* as `dyn`.
+[Quick start](https://hupe1980.github.io/schemreg/docs/quickstart/) ·
+[API reference](https://docs.rs/schemreg) · [Changelog](CHANGELOG.md)
 
 ## ✨ Features
 
@@ -42,6 +29,22 @@ Everything is opt-in; the default feature set pulls in no transport stack at all
 
 The codecs are independent of the transport features — pair the Avro codec with
 an Apicurio client, or use the Glue framing with no AWS SDK at all.
+
+## Your first record
+
+From a checkout, run this offline example. It uses a pre-registered Avro order in memory.
+
+```sh
+cargo run --locked --features avro --example first_record
+```
+
+Expect schema ID 42, two successful round trips and zero registrations. The example
+writes a payload prefix, moves the identifier into a Kafka header, then recovers
+from a cold cache outside the synchronous serializer. No broker or credentials needed.
+
+**Choose permissions first.** The default producer can register schemas.
+Use `SchemaResolution::LookupOnly` when another team owns registration.
+Call `prepare` during startup to catch a missing registration before sending.
 
 ## 🚀 Quick start
 
@@ -65,40 +68,36 @@ assert_eq!(payload, b"serialised-avro-bytes");
 # Ok::<(), schemreg::SchemaRegError>(())
 ```
 
-With a registry, and a producer that never writes to it:
+Register the Avro schema `"string"` under `orders-value` first. Set
+`SCHEMA_REGISTRY_URL` to your registry endpoint. This producer only reads
+the registration. Add Tokio for the async entry point.
 
-```rust,ignore
-use std::sync::Arc;
-use schemreg::{
-    AvroSchemaDecoder, AvroSchemaEncoder, CachedSchemaRegistry, ConfluentSchemaRegistry,
-    EncodeTarget, SchemaResolution, WireRecord,
-};
-
-let registry = ConfluentSchemaRegistry::builder()
-    .url("https://registry.example.com")
-    .basic_auth("user", "password")
-    .build()?;
-
-// Bounded (1 000 entries), coalescing, cancellation-safe.
-let cached = Arc::new(CachedSchemaRegistry::new(registry));
-
-let encoder = AvroSchemaEncoder::builder()
-    .registry(Arc::clone(&cached))
-    .schema(ORDER_SCHEMA)
-    .resolution(SchemaResolution::LookupOnly)   // needs only Subject:Read
-    .build()?;
-
-let framed = encoder.encode(order, "orders", EncodeTarget::Value).await?;
-
-// Consumer: one path for whichever framing the producer chose.
-let decoder = AvroSchemaDecoder::new(cached);
-let order = decoder.decode(framed).await?;                       // prefix-framed bytes…
-let order = decoder
-    .decode(WireRecord::from_headers(EncodeTarget::Value, value, headers))
-    .await?;                                                     // …or a header-mode record
+```sh
+cargo add tokio --features macros,rt-multi-thread
 ```
 
-→ [Quick start guide](https://hupe1980.github.io/schemreg/docs/quickstart/)
+```rust,no_run
+use schemreg::{
+    AvroSchemaEncoder, ConfluentSchemaRegistryBuilder,
+    EncodeTarget, SchemaResolution,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = ConfluentSchemaRegistryBuilder::from_env()?.build()?;
+    let encoder = AvroSchemaEncoder::builder()
+        .registry(registry)
+        .schema(r#""string""#)
+        .resolution(SchemaResolution::LookupOnly)
+        .build()?;
+
+    let side = EncodeTarget::Value;
+    encoder.prepare("orders", side).await?;
+    let bytes = encoder.try_encode_ser(&"ready", "orders", side)?;
+    println!("Encoded {} bytes", bytes.len());
+    Ok(())
+}
+```
 
 ## 🔬 What goes on the wire
 
@@ -146,10 +145,13 @@ every encoder.
 | `SchemaId` *(default)* | `0x00` + 4 bytes | anything Confluent-compatible |
 | `SchemaGuid` | `0x01` + 16 bytes | Confluent Platform 8+ |
 
-The default writes to your registry — the same default the Confluent Java serdes
-ship, and the same one that quietly creates a production version the first time a
-developer's local schema drifts. `LookupOnly` turns that into a startup failure
-with an error that is **not** retryable, so a retry loop stops rather than spins.
+With `UseLatestVersion`, Avro resolves into the selected writer schema.
+Validated JSON must satisfy both contracts. Protobuf requires identical
+source text and no registry references. For independently managed Protobuf
+schemas, prefer exact lookup. Opaque bytes stay the caller's responsibility.
+
+Both REST clients accept a [renewable token provider](https://docs.rs/schemreg/latest/schemreg/struct.TokenProvider.html) via `build_with_token_provider` over HTTPS.
+Concurrent requests share one refresh and cache-only serializers never call it.
 
 Placement is a per-call choice: `encode` puts the prefix in front of the payload,
 `encode_with_header` returns it as a Kafka header value with the payload left
@@ -167,43 +169,29 @@ unframed.
 | Apicurio Registry v3 | Confluent framing; group + artifact addressing | ✅ Native v3 client |
 | Apicurio (compat mode) | Confluent framing and REST API | ✅ Via `ConfluentSchemaRegistry` |
 | AWS Glue Schema Registry | `0x03` + compression + 16-byte UUID | ✅ Native SDK client |
-| Azure Event Hubs Schema Registry | Schema ID out-of-band, own REST API | ⬜ Out of scope |
-| Buf Schema Registry | None — build-time only | ⛔ No runtime framing to implement |
 
-¹ Compatible REST APIs; the CI suite runs against Confluent's own registry and
-mocked REST servers, not against Karapace or Redpanda themselves.
+¹ The local Docker suite tested Confluent Platform 8.4.0, Karapace 6.2.4,
+Redpanda 26.2.1 and Apicurio 3.3.7 on 2026-12-15. It covers Avro registration,
+exact lookup, ID and version reads, latest and missing subjects. Only Confluent
+returned a GUID in these runs. Run `just registry-matrix` to repeat the checks.
 
-Any type implementing `SchemaRegistryClient` works as a backend. Only four
-methods are required; the rest default to `NotSupported`, which is never
-`is_retryable()`.
+Implement `SchemaRegistryClient` for another backend. For dynamic dispatch,
+use `DynSchemaRegistryClient`.
 
 → [Choosing a backend](https://hupe1980.github.io/schemreg/docs/backends/)
 
 ## 🔗 Using it with a Kafka client
 
-`schemreg` produces and consumes `Bytes` — moving them to and from a broker is
-the client's job. With [krafka](https://github.com/hupe1980/krafka), a
-pure-Rust async Kafka client: encode, then send; poll, then decode.
-
-```rust,ignore
-let framed = encoder.encode(order, "orders", EncodeTarget::Value).await?;
-producer.send(Record::new("orders", framed).key("order-1")).await?;
-
-for record in consumer.poll(Duration::from_secs(1)).await? {
-    let Some(value) = record.value.clone() else { continue };
-    let headers = record.headers.iter().filter_map(|(k, v)| Some((k, v.as_ref()?)));
-    let order = decoder
-        .decode(WireRecord::from_headers(EncodeTarget::Value, value, headers))
-        .await?;
-}
-```
+Your Kafka client sends and receives bytes. To decode a record, pass the
+matching key or value and its headers to `WireRecord::from_headers`.
+Handle a null value as a tombstone before decoding.
 
 Inside a synchronous serializer hook, resolve the subject once at startup and
 frame with the cache-only `try_` methods — no registry round-trip per record:
 
 ```rust,ignore
 encoder.prepare("orders", EncodeTarget::Value).await?;             // startup
-let framed = encoder.try_encode_ser(&order, "orders", EncodeTarget::Value)?; // in the hook
+let framed = encoder.try_encode_ser(&"ready", "orders", EncodeTarget::Value)?; // in the hook
 ```
 
 → [Kafka integration — producing, consuming, header framing, error mapping](https://hupe1980.github.io/schemreg/docs/kafka-integration/)
@@ -221,6 +209,7 @@ of them are executed in CI.
 | [`protobuf_wire_format`](examples/protobuf_wire_format.rs) | 🧬 Message-index framing, with hex dumps |
 | [`protobuf_roundtrip`](examples/protobuf_roundtrip.rs) | 🧬 Descriptor-derived paths and wrong-type rejection |
 | [`avro_roundtrip`](examples/avro_roundtrip.rs) | 🪶 Avro encode → framing → decode, plus serde |
+| [`first_record`](examples/first_record.rs) | Offline Avro, prefix and header output, cache recovery |
 | [`krafka`](examples/krafka/src/main.rs) | 🔌 A krafka `Serializer` over `prepare` + `try_encode_ser` |
 | [`avro_references`](examples/avro_references.rs) | 🔗 Cross-subject references on the writer *and* reader side |
 | [`json_roundtrip`](examples/json_roundtrip.rs) | 📋 JSON Schema validation on encode and decode |
@@ -232,29 +221,19 @@ of them are executed in CI.
 cargo run --example schema_resolution --features confluent
 ```
 
-## 📚 Documentation
-
-| Where | What |
-|---|---|
-| [hupe1980.github.io/schemreg](https://hupe1980.github.io/schemreg/) | Guides: wire formats, producers, codecs, Kafka integration, caching, backends, resilience, security, performance, testing |
-| [docs.rs/schemreg](https://docs.rs/schemreg) | API reference |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes and breaking changes |
-| [Migrating to 0.8](https://hupe1980.github.io/schemreg/docs/migrating-0-8/) | Upgrading from 0.7.x |
-| [Migrating to 0.7](https://hupe1980.github.io/schemreg/docs/migrating-0-7/) | Upgrading from 0.6.x |
-| [Migrating to 0.6](https://hupe1980.github.io/schemreg/docs/migrating-0-6/) | Upgrading from 0.5.x |
-| [Migrating to 0.5](https://hupe1980.github.io/schemreg/docs/migrating-0-5/) | Upgrading from 0.4.x |
-| [conformance/](conformance/README.md) | The cross-language conformance harness |
-
 ## 🤝 Contributing
 
 ```sh
-just ci           # every check CI runs, locally (needs just, zola, nightly for docs)
+just ci           # local build, test and docs matrix (needs just, zola, nightly for docs)
 just ci-full      # plus cargo-deny, cargo-audit, the MSRV build and the Docker conformance harness
+just registry-matrix  # six disposable registry modes (Docker)
+just fuzz-smoke       # bounded decoder run (nightly and cargo-fuzz 0.13.2)
+just contention       # prepared JSON encode latency by worker count
 just site-serve   # the documentation site, at http://127.0.0.1:1111
 ```
 
-`.github/workflows/ci.yml` calls the same recipes, so a check that passes
-locally cannot fail in CI for a different reason.
+`.github/workflows/ci.yml` calls the same recipes. See the [API migration
+review](conformance/downstream/README.md) for the downstream compatibility checks.
 
 Issues and pull requests are welcome. The
 [testing strategy](https://hupe1980.github.io/schemreg/docs/testing/) explains

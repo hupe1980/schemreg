@@ -364,10 +364,9 @@ async fn a_non_validating_decoder_never_resolves_references() {
 }
 
 /// A `$ref` written as a bare relative name is resolved by `jsonschema` against
-/// a base URI before it reaches the retriever, so the lookup has to match on
-/// the final path segment as well as on the full URI.
+/// the synthetic base URI before it reaches the retriever.
 #[tokio::test]
-async fn a_relative_ref_resolves_by_its_final_segment() {
+async fn a_relative_ref_resolves_from_the_synthetic_base() {
     const NAMED: &str = r#"{"type":"object","properties":{"n":{"$ref":"city.json"}}}"#;
     let encoder = JsonSchemaEncoder::builder()
         .registry(Arc::new(RefRegistry::chain()))
@@ -409,4 +408,109 @@ async fn framing_is_unaffected_by_reference_resolution() {
 
     assert_eq!(framed[0], 0x00);
     assert_eq!(&framed[1..5], &[0, 0, 0, 1]);
+}
+
+#[tokio::test]
+async fn latest_writer_resolves_its_own_transitive_closure_once() -> Result<()> {
+    let mut registry = RefRegistry::chain();
+    registry.subjects.insert(
+        "orders-value".into(),
+        (
+            ORDER.into(),
+            vec![SchemaReference::new(ADDRESS_REF, "address-value", 1i32)],
+        ),
+    );
+    let registry = Arc::new(registry);
+    let enc = JsonSchemaEncoder::builder()
+        .registry(registry.clone())
+        .schema("{}")
+        .resolution(schemreg::SchemaResolution::UseLatestVersion)
+        .build()?;
+    enc.prepare("orders", EncodeTarget::Value).await?;
+    assert!(
+        enc.try_encode(&serde_json::json!({}), "orders", EncodeTarget::Value)
+            .is_err()
+    );
+    assert_eq!(registry.fetches.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_writer_bounds_fetches_before_request_and_never_caches_failure() -> Result<()> {
+    let mut registry = RefRegistry::chain();
+    let mut refs = vec![];
+    for i in 0..257 {
+        let subject = format!("s{i}");
+        registry
+            .subjects
+            .insert(subject.clone(), ("{}".into(), vec![]));
+        refs.push(SchemaReference::new(format!("r{i}"), subject, 1i32));
+    }
+    registry
+        .subjects
+        .insert("orders-value".into(), ("{}".into(), refs));
+    let registry = Arc::new(registry);
+    let enc = JsonSchemaEncoder::builder()
+        .registry(registry.clone())
+        .schema("{}")
+        .resolution(schemreg::SchemaResolution::UseLatestVersion)
+        .build()?;
+    let error = enc
+        .prepare("orders", EncodeTarget::Value)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("256"));
+    assert_eq!(registry.fetches.load(Ordering::SeqCst), 257);
+    assert!(
+        enc.try_encode(&serde_json::json!({}), "orders", EncodeTarget::Value)
+            .unwrap_err()
+            .is_not_cached()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_rejects_unsupplied_uri_without_echoing_or_contacting_it() -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut registry = RefRegistry::chain();
+    let uri = format!("http://{}/private-marker", listener.local_addr().unwrap());
+    registry.subjects.insert(
+        "orders-value".into(),
+        (serde_json::json!({"$ref":uri}).to_string(), vec![]),
+    );
+    let enc = JsonSchemaEncoder::builder()
+        .registry(Arc::new(registry))
+        .schema("{}")
+        .resolution(schemreg::SchemaResolution::UseLatestVersion)
+        .build()?;
+    let error = enc
+        .prepare("orders", EncodeTarget::Value)
+        .await
+        .unwrap_err();
+    assert!(error.is_config_error());
+    assert!(!format!("{error} {error:?}").contains("private-marker"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn matching_file_name_does_not_authorize_another_origin_or_directory() {
+    for name in [
+        "https://other.invalid/city.json",
+        "other/city.json",
+        "city.json",
+    ] {
+        let schema = serde_json::json!({"$ref":name}).to_string();
+        let err = JsonSchemaEncoder::builder()
+            .registry(Arc::new(RefRegistry::chain()))
+            .schema(schema)
+            .dependencies([(CITY_REF, CITY)])
+            .build()
+            .unwrap_err();
+        assert!(err.is_config_error());
+    }
 }

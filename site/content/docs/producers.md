@@ -55,14 +55,22 @@ The frame carries the subject head's ID, so the bytes must match the head's
 schema. The Avro encoder resolves its value into the head's schema — added
 fields take their defaults, `int` widens to `long` — exactly as Confluent's Java
 serializer does. A value the head cannot represent is an encode error, and
-nothing is framed. JSON and Protobuf payloads are written as the encoder's own
-message; keep the subject's compatibility level enforcing that they still read.
+nothing is framed.
+
+| Input | What happens when the head changes |
+|---|---|
+| JSON | With validation enabled, both the local contract and selected writer must accept the value. The writer's references resolve on cache fill. |
+| Protobuf | A changed source, including formatting, or a nonempty reference list yields `NotSupported`. Message indexes depend on declaration order. Use `LookupOnly` to pin the registration. |
+| Already serialized bytes | The registry format must match the declared type. The caller must ensure the bytes conform. |
+
+Disabling JSON validation skips value checks. The format check still runs.
+A producer error is preferable to publishing an ID that a validating consumer
+cannot use. Call `invalidate_subject` and prepare again after a rollout.
 
 ### Resolution is cached per subject
 
 The first encode for a subject resolves it; the rest are served from a bounded,
-coalescing in-memory map, so N tasks racing on a cold subject issue exactly one
-round-trip. Under `UseLatestVersion`, `invalidate_subject` is how a long-lived
+coalescing in-memory map, so concurrent calls share one resolution. A reference closure or GUID lookup can require additional requests. Under `UseLatestVersion`, `invalidate_subject` is how a long-lived
 producer picks up a newer head without a restart:
 
 ```rust,ignore

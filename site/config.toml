@@ -7,7 +7,7 @@
 
 base_url = "https://hupe1980.github.io/schemreg"
 title = "schemreg"
-description = "Async schema registry client for Kafka in Rust — Confluent (schema ID, GUID, and header framing), Apicurio Registry v3, and AWS Glue, with Avro, JSON Schema, and Protobuf codecs."
+description = "Use schemreg to encode and decode Kafka records in Rust with Avro, JSON Schema or Protobuf. Connect to Confluent Schema Registry, Apicurio or AWS Glue."
 
 default_language = "en"
 compile_sass = true
@@ -48,10 +48,10 @@ index_format = "elasticlunr_javascript"
 
 [extra]
 # ── Identity ───────────────────────────────────────────────────────────────
-tagline = "Kafka wire formats, exactly."
-subtitle = "An async Rust schema-registry client that speaks Confluent v0 and v1, Kafka-header schema IDs, and AWS Glue framing — verified byte-for-byte against the official serializers."
+tagline = "Rust schema registry client for Kafka"
+subtitle = "Encode and decode Avro, JSON Schema and Protobuf records with Confluent or Apicurio. Read and write AWS Glue frames with an optional SDK client."
 crate_name = "schemreg"
-crate_version = "0.6"
+crate_version = "0.9.0"
 repo = "https://github.com/hupe1980/schemreg"
 repo_branch = "main"
 docs_rs = "https://docs.rs/schemreg"
@@ -60,4 +60,3 @@ author = "hupe1980"
 
 # ── SEO ────────────────────────────────────────────────────────────────────
 og_image = "img/og.png"
-keywords = "kafka, schema registry, rust, confluent, apicurio, aws glue, avro, protobuf, json schema, wire format, serde, async"

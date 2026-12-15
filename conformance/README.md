@@ -21,28 +21,6 @@ for every fixture, that `schemreg`:
    that is merely permissive; and
 3. decodes it **through the codecs** to the value the reference serialized.
 
-## Why this exists
-
-Golden vectors written from reading a specification are only as good as the
-reading. That is exactly how the v0.3.0 Protobuf message-index bug survived a
-fully green test suite: the implementation and the golden vector agreed with
-each other, and both disagreed with every other client in the ecosystem.
-
-The `.proto` in [`shop.proto`](shop.proto) is arranged so the fixture set covers
-every message-index shape that exists:
-
-| Message | Index path | Encoded bytes | What it pins |
-|---|---|---|---|
-| `Order` | `[0]` | `00` | the mandated single-`0x00` optimisation |
-| `Invoice` | `[1]` | `02 02` | ZigZag-encoded element **count** |
-| `Refund` | `[2]` | `02 04` | ZigZag-encoded segment value |
-| `Invoice.Line` | `[1, 0]` | `04 02 00` | two-segment nesting |
-| `Invoice.Tax` | `[1, 1]` | `04 02 02` | sibling nested types |
-| `Invoice.Tax.Rate` | `[1, 1, 0]` | `06 02 02 00` | three-segment nesting |
-
-Avro and JSON Schema fixtures are included too, pinning that those formats carry
-**no** message-index array at all.
-
 ## Regenerating
 
 ```bash
@@ -66,3 +44,22 @@ rather than at the next interop incident.
 - `use.deprecated.format: False` is set explicitly. The deprecated format writes
   the index array as plain unsigned varints; the current one ZigZag-encodes
   them. `schemreg` implements the current format only.
+
+## Glue and registry operations
+
+`bash conformance/glue/check.sh` resolves software.amazon.glue:schema-registry-serde
+3.0.1 with Maven, checks the AWS jar digests, then runs the Java encoder and
+reader with networking disabled. Each row of tests/fixtures/glue.tsv contains
+the compression mode, version UUID, body hex and AWS frame hex. Empty, binary
+and repetitive inputs each run with and without ZLIB. Rust reads the fixture,
+checks the header and returns fresh frames to the Java reader. Compression
+streams may differ while reconstructing exactly the same bytes. This check is
+also part of `just conformance`. No AWS account or Kafka connection is required
+for the Glue cases.
+
+`just registry-matrix` runs the Rust REST clients against pinned disposable
+services on random loopback ports. Karapace has a separate Kafka leader
+election group and storage topic so it cannot lead the Confluent cluster.
+The Avro probes exercise registration, lookup of an earlier version, reads
+by ID, version and latest, missing subjects and GUID reads when returned.
+The Apicurio probes separate native content IDs, global IDs and ccompat v7.

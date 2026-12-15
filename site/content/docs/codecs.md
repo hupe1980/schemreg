@@ -156,17 +156,17 @@ let framed = encoder
     .await?;
 ```
 
-Validation is **on** for the encoder and **off** for the decoder. Producers are
-assumed to have validated on encode, and revalidating every consumed record
-doubles the cost for a check that has already run — turn it on with
-`JsonSchemaDecoder::with_validation` in test environments or strict pipelines.
-With validation off, no validator is ever compiled.
+Encoders validate by default. With `UseLatestVersion`, the value must pass
+both the local and selected writer schemas. Disabling validation skips
+per-record checks. The encoder still compiles the local schema at build time.
+
+Decoders parse JSON without schema validation by default. Choose
+`JsonSchemaDecoder::with_validation` to validate incoming records.
 
 ### `$ref` across subjects
 
-The same problem as Avro references, the same shape of answer. A document whose
-`$ref` points at another subject is stored verbatim and is not compilable alone;
-the decoder fetches the transitive closure and compiles the set together.
+A validating decoder fetches declared references transitively and compiles
+the documents together.
 
 The encoder is given the same documents locally as `(name, schema)` pairs, where
 `name` is the `$ref` string — the same value that goes in
@@ -185,14 +185,9 @@ let encoder = JsonSchemaEncoder::builder()
     .build()?;
 ```
 
-Order is irrelevant here, unlike Avro: JSON Schema resolves by URI. A recursive
-`$ref` is legal and is compiled rather than rejected, while the fetch walk still
-terminates because each `(subject, version)` is visited once.
-
-Compilation **never reaches the network**. `jsonschema` is built without
-`resolve-http`, and the retriever only answers from what you supplied, so a
-`$ref` to a URL nobody provided is a compile error rather than an outbound
-request.
+Match each reference by URI or relative path. Supply the resolved URI
+when the schema sets an explicit base. A matching filename from another
+directory is insufficient. Compilation never fetches a missing URL.
 
 ## Protobuf
 

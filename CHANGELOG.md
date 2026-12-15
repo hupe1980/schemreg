@@ -8,6 +8,35 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ---
 
+## [0.9.0] — 2026-12-15
+
+### Breaking
+
+- `UseLatestVersion` rejects a different schema type. Validated JSON must
+  satisfy both the local and selected writer schemas. Protobuf requires
+  identical source without references. Use `LookupOnly` for imported or
+  reformatted definitions.
+- JSON references must match a declared URI or relative path. Supply the
+  resolved URI for an explicit base. Matching filenames alone no longer
+  select a schema.
+- JSON validation errors omit schema paths and input values. Use error
+  predicates instead of parsing messages.
+
+### Added
+
+- `build_with_token_provider` on both REST clients for renewable HTTPS
+  bearer credentials, shared refresh and optional Confluent Cloud routing.
+- Offline Avro example, codec and contention benchmarks, AWS Java framing
+  fixtures and Docker registry checks.
+
+### Fixed
+
+- Reject overflowing Protobuf message indexes without panicking or truncating.
+- Keep JSON references offline even when another crate enables retrieval.
+  Check the unique reference budget before fetching.
+- Publish completed cache fills before another fetch can start for the same key.
+- Raise the direct serde_json minimum to 1.0.157 and refresh the lockfiles.
+
 ## [0.8.0] — 2026-12-03
 
 Every codec gets a synchronous, cache-only path for Kafka clients with
@@ -581,6 +610,7 @@ coalescing per-task cost *falls* from 8.06 µs at 1 task to 0.33 µs at 256.
 - Initial release: Confluent and AWS Glue wire formats, trait-based client
   abstraction, in-memory caching with in-flight coalescing, Avro codec.
 
+[0.9.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.9.0
 [0.8.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.8.0
 [0.7.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.7.0
 [0.6.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.6.0

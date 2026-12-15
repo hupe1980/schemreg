@@ -185,7 +185,7 @@ fn zigzag_decode_u32(raw: u64) -> Result<u32> {
             "Protobuf message-index value ZigZag-decodes to the negative number {} — \
              the frame is not Confluent Protobuf-framed, or was produced by a \
              non-conforming serializer",
-            -(((raw >> 1) + 1) as i64)
+            !((raw >> 1) as i64)
         )));
     }
     let value = raw >> 1;
@@ -212,6 +212,12 @@ fn read_varint(data: &[u8], offset: usize) -> Result<(u64, usize)> {
         }
         let byte = data[pos] as u64;
         pos += 1;
+        // Only one bit remains in the tenth byte. Do not truncate excess bits.
+        if shift == 63 && byte > 1 {
+            return Err(SchemaRegError::wire_format(
+                "varint overflow in Protobuf message-index",
+            ));
+        }
         result |= (byte & 0x7F) << shift;
         if byte & 0x80 == 0 {
             break;

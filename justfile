@@ -5,7 +5,7 @@
 # drifted apart. `just ci-parity` fails when a gate recipe has no CI step.
 #
 #   just            list every recipe
-#   just ci         everything CI runs, except supply chain, MSRV and Docker
+#   just ci         local feature, example, benchmark and documentation checks
 #   just ci-full    `ci` plus deny, audit, MSRV and cross-language conformance
 #   just pre-commit the fast subset worth running before every commit
 
@@ -28,11 +28,11 @@ test_sets := "'' confluent apicurio glue avro json protobuf ALL"
 default:
     @just --list
 
-# Everything CI runs except supply chain, MSRV and the Docker conformance job.
+# Local feature matrix. Cross-platform, live registry and fuzz jobs run separately.
 ci: fmt-check clippy public-api test doc examples bench-smoke site-check ci-parity
     @echo "✓ ci passed"
 
-# `ci` plus every job that needs the network, another toolchain or Docker.
+# Include dependency policy, MSRV and cross-language fixtures.
 ci-full: ci deny audit msrv conformance
     @echo "✓ ci-full passed"
 
@@ -86,6 +86,7 @@ examples:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --examples --no-default-features
+    cargo run -q --locked --features avro --example first_record
     for file in examples/*.rs; do
       name="$(basename "$file" .rs)"
       echo "── example $name"
@@ -102,11 +103,13 @@ test-all-features:
 
 # Compiles and smoke-runs the benchmarks. Not a performance gate.
 bench-smoke:
-    cargo bench --all-features --bench wire -- --warm-up-time 0.2 --measurement-time 0.5 --sample-size 10
+    cargo bench --locked --bench wire -- --test
+    cargo bench --locked --features avro,json,protobuf --bench codecs -- --test
 
-# Full benchmark run, for the numbers quoted on the performance page.
+# Full Criterion benchmark run.
 bench:
-    cargo bench --all-features --bench wire
+    cargo bench --locked --bench wire
+    cargo bench --locked --features avro,json,protobuf --bench codecs
 
 # Builds the site and resolves internal links. CI also fetches external links;
 # locally that is `just site-check-external`, since it needs the network.
@@ -124,7 +127,9 @@ deny:
     cargo deny check
 
 audit:
-    cargo audit --deny warnings
+    python3 conformance/audit.py
+    python3 conformance/check_dependencies.py
+    python3 conformance/test_controls.py
 
 msrv:
     cargo +{{msrv}} build --all-features --locked
@@ -152,5 +157,32 @@ conformance:
     set -euo pipefail
     trap 'docker compose -f conformance/docker-compose.yml down -v' EXIT
     docker compose -f conformance/docker-compose.yml up --build --abort-on-container-exit --exit-code-from fixtures
-    git diff --exit-code -- tests/fixtures/
+    git diff --exit-code -- tests/fixtures/confluent_conformance.json
+    bash conformance/glue/check.sh
     cargo test --all-features --test conformance_fixtures
+
+# Local, isolated registry capability checks.
+registry-matrix:
+    bash conformance/registries/check.sh
+
+# Bounded offline smoke run. Give libFuzzer a writable corpus separate from seeds.
+fuzz-smoke:
+    cargo +nightly-2026-11-14 test --locked --manifest-path fuzz/Cargo.toml --bin records
+    bash fuzz/run.sh smoke
+
+fuzz-weekly:
+    bash fuzz/run.sh weekly
+    bash fuzz/run.sh coverage
+
+fuzz-replay input:
+    bash fuzz/run.sh replay {{quote(input)}}
+
+fuzz-minimize input:
+    bash fuzz/run.sh minimize {{quote(input)}}
+
+# Compare the declared API with the immutable v0.8.0 commit and build consumers.
+api-contract:
+    python3 conformance/downstream/check.py
+
+contention:
+    cargo bench --locked --features avro,json,protobuf --bench contention

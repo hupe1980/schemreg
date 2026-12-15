@@ -262,7 +262,8 @@ img, svg { max-width: 100%; }
   background: var(--bg-inset); border: 1px solid var(--border);
   border-radius: var(--radius); padding: .55rem .55rem .55rem .85rem;
   max-width: 100%; overflow: hidden;
-  code { color: var(--fg); white-space: nowrap; overflow-x: auto; flex: 1; }
+  code { color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; flex: 1; }
+  code span { white-space: nowrap; }
 }
 .copy-btn {
   flex: none; cursor: pointer; font: inherit; font-size: .8rem; font-weight: 560;
@@ -280,6 +281,7 @@ img, svg { max-width: 100%; }
 }
 
 .hero-code pre, .code-panel pre {
+  padding: 1rem; overflow-x: auto;
   margin: 0; border-radius: var(--radius-lg);
   border: 1px solid var(--border); box-shadow: var(--shadow-lg);
 }
@@ -612,6 +614,8 @@ img, svg { max-width: 100%; }
 }
 
 @media (max-width: 560px) {
+  .bar { gap: .6rem; padding-inline: .85rem; }
+  .matrix th, .matrix td { padding: .55rem .32rem; }
   .site-nav { gap: 1rem; a:nth-child(3) { display: none; } }
   .icon-btn kbd { display: none; }
   .hero-facts { gap: 1.1rem; }

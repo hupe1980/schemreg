@@ -22,10 +22,12 @@
 
       <div class="card-grid">
         {% for p in section.pages %}
+        {% if not p.extra.legacy %}
         <a class="doc-card" href="{{ p.permalink | safe }}">
           <h2>{{ p.title }}</h2>
           <p>{{ p.description }}</p>
         </a>
+        {% endif %}
         {% endfor %}
       </div>
     </article>

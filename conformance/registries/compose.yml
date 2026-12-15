@@ -1,0 +1,28 @@
+services:
+  kafka:
+    image: confluentinc/cp-kafka:8.4.0@sha256:dfc55ae0803ae960c7aaa4f669f74fc884938b6d8e9ef2f9107078b49628642f
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.4.0@sha256:12cd2770fa25df65243dabafd5eef5337ea1145a3cb85afc8a27f7151dfa2999
+    ports: ["127.0.0.1::8081"]
+  karapace:
+    entrypoint: [python3, -m, karapace]
+    image: ghcr.io/aiven-open/karapace:6.2.4@sha256:005eda40272a09f34e60605ae40b1c205c0a5119164b8a090a51ad7f939f79f3
+    depends_on:
+      kafka: {condition: service_healthy}
+    ports: ["127.0.0.1::8081"]
+    environment:
+      KARAPACE_KARAPACE_REGISTRY: "true"
+      KARAPACE_ADVERTISED_HOSTNAME: karapace
+      KARAPACE_BOOTSTRAP_URI: kafka:9092
+      KARAPACE_HOST: 0.0.0.0
+      KARAPACE_PORT: 8081
+      KARAPACE_TOPIC_NAME: _karapace_schemas
+      KARAPACE_GROUP_ID: karapace-matrix
+      KARAPACE_LOG_LEVEL: WARNING
+  apicurio:
+    image: quay.io/apicurio/apicurio-registry:3.3.7@sha256:dc0e9dc598762cc6a086168171054e60e9d0acde0f89d84cf198704a0f9d74a5
+    ports: ["127.0.0.1::8080"]
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.2.1@sha256:9a47c1f8d6736f98fa2616f6f0b715c051cb0bdac1a1176e38321bf45a5b572d
+    command: [redpanda, start, --mode, dev-container, --smp, "1", --memory, 512M, --schema-registry-addr, "0.0.0.0:8081"]
+    ports: ["127.0.0.1::8081"]

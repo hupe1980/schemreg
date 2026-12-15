@@ -87,6 +87,13 @@ pub mod error_code {
 #[non_exhaustive]
 #[derive(Debug, Clone, Error)]
 pub enum SchemaRegError {
+    /// The application could not supply a valid credential. No HTTP status.
+    #[error("bearer credential unavailable")]
+    TokenUnavailable,
+    /// The token callback exceeded its deadline. No registry request was sent.
+    #[error("bearer credential refresh timed out")]
+    TokenTimeout,
+
     /// Transport-level failure: DNS, connection refused or reset, timeout, I/O.
     ///
     /// These are retryable by callers that implement retry / circuit-breaker logic.
@@ -307,12 +314,15 @@ impl SchemaRegError {
         matches!(self, Self::Tls(_))
     }
 
-    /// Returns `true` if this is an [`Auth`](Self::Auth) error (HTTP 401/403).
+    /// Returns `true` if this is an authentication error (HTTP 401/403 or token acquisition).
     ///
     /// Auth errors require credential rotation and should **not** be retried.
     #[must_use]
     pub fn is_auth_error(&self) -> bool {
-        matches!(self, Self::Auth { .. })
+        matches!(
+            self,
+            Self::Auth { .. } | Self::TokenUnavailable | Self::TokenTimeout
+        )
     }
 
     /// Returns `true` if this is a structured [`Api`](Self::Api) error from the registry.

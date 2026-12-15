@@ -1,8 +1,24 @@
 +++
-title = "Quick start"
+title = "Encode your first Kafka record in Rust"
 description = "Install schemreg, frame a Kafka record with its schema ID, and decode it again — with a Confluent Schema Registry, AWS Glue, or no registry at all."
 weight = 1
 +++
+
+## Your first record
+
+From a checkout, run this offline example. It uses a pre-registered Avro order in memory.
+
+```sh
+cargo run --locked --features avro --example first_record
+```
+
+Expect schema ID 42, two successful round trips and zero registrations. The example
+writes a payload prefix, moves the identifier into a Kafka header, then recovers
+from a cold cache outside the synchronous serializer. No broker or credentials needed.
+
+**Choose permissions first.** The default producer can register schemas.
+Use `SchemaResolution::LookupOnly` when another team owns registration.
+Call `prepare` during startup to catch a missing registration before sending.
 
 ## Install
 
@@ -26,8 +42,7 @@ cargo add schemreg --features confluent,avro
 The codecs are independent of the transport features: pair the Avro codec with
 an Apicurio client, or use the Glue framing with no AWS SDK at all.
 
-Minimum supported Rust version: **1.94.1** — the floor the current AWS SDK requires.
-Building the REST clients needs a C compiler (for aws-lc-rs); no CMake, no Go, no OpenSSL.
+Use Rust 1.94.1 or later. Building the REST clients requires a C toolchain.
 
 ## Frame and unframe, with no registry
 
@@ -45,7 +60,7 @@ assert_eq!(&framed[..5], &[0x00, 0, 0, 0, 42]);
 let (key, payload) = decode_wire_format(&framed)?;
 assert_eq!(key.as_id(), Some(SchemaId::new(42)));
 assert_eq!(payload, b"serialised-avro-bytes");
-# Ok::<(), schemreg::SchemaRegError>(())
+
 ```
 
 Decoding returns a [`SchemaKey`] rather than a bare ID because the *producer*
@@ -55,51 +70,39 @@ chooses the wire format version — see [Wire formats](@/docs/wire-formats.md).
 
 ## With a Confluent-compatible registry
 
-```rust,ignore
-use std::sync::Arc;
+Register the Avro schema `"string"` under `orders-value` first. Set
+`SCHEMA_REGISTRY_URL` to your registry endpoint. This producer only reads
+the registration. Add Tokio for the async entry point.
 
-use bytes::Bytes;
+```sh
+cargo add tokio --features macros,rt-multi-thread
+```
+
+```rust,no_run
 use schemreg::{
-    CachedSchemaRegistry, ConfluentSchemaEncoder, ConfluentSchemaRegistry, EncodeTarget,
-    PayloadEncoder, SchemaResolution, SchemaType, WireFormatDecoder,
+    AvroSchemaEncoder, ConfluentSchemaRegistryBuilder,
+    EncodeTarget, SchemaResolution,
 };
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let registry = ConfluentSchemaRegistry::builder()
-        .url("https://registry.example.com")
-        .basic_auth("user", "password")
-        .build()?;
-
-    // Bounded (1 000 entries), coalescing, cancellation-safe.
-    let cached = Arc::new(CachedSchemaRegistry::new(registry));
-
-    let encoder = ConfluentSchemaEncoder::builder()
-        .registry(Arc::clone(&cached))
-        .schema(
-            r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"string"}]}"#,
-            SchemaType::Avro,
-        )
-        // The default registers the schema. This one only ever reads.
+    let registry = ConfluentSchemaRegistryBuilder::from_env()?.build()?;
+    let encoder = AvroSchemaEncoder::builder()
+        .registry(registry)
+        .schema(r#""string""#)
         .resolution(SchemaResolution::LookupOnly)
         .build()?;
 
-    let raw = Bytes::from_static(b"\x04\x08some-avro-payload");
-    let framed = encoder.encode(raw, "orders", None, EncodeTarget::Value).await?;
-
-    // Consumer: strips the frame, reusing the same cache for schema lookups.
-    let decoder = WireFormatDecoder::confluent(cached);
-    let message = decoder.decode(framed).await?;
-
-    println!("{} bytes as {:?}", message.payload.len(), message.schema_format);
+    let side = EncodeTarget::Value;
+    encoder.prepare("orders", side).await?;
+    let bytes = encoder.try_encode_ser(&"ready", "orders", side)?;
+    println!("Encoded {} bytes", bytes.len());
     Ok(())
 }
 ```
 
-The encoder here frames bytes you serialised yourself. To serialise *and* frame
-in one step, use a typed codec — see [Codecs](@/docs/codecs.md).
-
-Next: wire it to a broker with [a Kafka client](@/docs/kafka-integration.md).
+Pass the bytes to a [Kafka client](@/docs/kafka-integration.md).
+See [Codecs](@/docs/codecs.md) for record schemas and decoding.
 
 ## With AWS Glue
 
@@ -116,10 +119,10 @@ let (id, payload) = decode_glue_wire_format(&framed)?;
 
 assert_eq!(id, version_id);
 assert_eq!(payload, b"avro bytes");
-# Ok::<(), Box<dyn std::error::Error>>(())
+
 ```
 
-With real credentials, use the SDK-backed client:
+For SDK access, enable `glue` and add `aws-config` to your application.
 
 ```rust,ignore
 use aws_config::BehaviorVersion;
@@ -156,3 +159,16 @@ cargo run --example glue_roundtrip         --features glue
 cargo run --example apicurio_roundtrip     --features apicurio
 cargo run --example custom_backend
 ```
+
+## When a record fails
+
+| Signal | Next step |
+|---|---|
+| Kafka value is null | Handle the tombstone before decoding. Empty bytes are a distinct, present value. |
+| Schema header present | Pass the matching key or value target and all headers to `WireRecord::from_headers`. A malformed matching header fails. |
+| `is_not_cached()` | Prepare asynchronously outside the callback and retry once after success. |
+| `is_not_found()` | Check the registry, subject and registered version. Avoid silently creating a new version. |
+| `is_not_supported()` | Check the requested identity, layout and backend capabilities. |
+| `is_wire_format_error()` | Inspect the framing choice and writer schema. Quarantine invalid input. |
+| `is_auth_error()` or `is_tls_error()` | Check credentials, endpoint and trust configuration. |
+| `is_retryable()` | Budget attempts across the application and client. |

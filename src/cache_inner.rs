@@ -188,6 +188,7 @@ where
     {
         self.invalidation_generation.fetch_add(1, Ordering::SeqCst);
 
+        let mut in_flight = self.in_flight.lock();
         let removed: Vec<K> = {
             let mut store = self.store.write();
             let Store { entries, order } = &mut *store;
@@ -209,13 +210,13 @@ where
 
         let mut cancelled = Vec::new();
         {
-            let mut in_flight = self.in_flight.lock();
             for key in &removed {
                 if let Some(entry) = in_flight.remove(key) {
                     cancelled.push((key.clone(), entry.waiters));
                 }
             }
         }
+        drop(in_flight);
         for (key, waiters) in cancelled {
             self.notify_cancelled(&key, waiters);
         }
@@ -345,7 +346,15 @@ where
         // Claim the in-flight slot. Failing to claim it means `invalidate` or
         // `clear` removed it while the fetch was running: the result is still
         // returned to this caller, but must not be stored.
-        let waiters = self.take_in_flight(&key, leader_token);
+        // Publish the entry before a second leader can claim this key.
+        // Lock order matches the slow-path recheck above.
+        let mut in_flight = self.in_flight.lock();
+        let waiters = match in_flight.get(&key) {
+            Some(entry) if entry.token == leader_token => {
+                in_flight.remove(&key).map(|entry| entry.waiters)
+            }
+            _ => None,
+        };
         guard.completed = true;
 
         let outcome = match result {
@@ -382,6 +391,7 @@ where
             Err(e) => Err(e),
         };
 
+        drop(in_flight);
         if let Some(waiters) = waiters {
             for waiter in waiters {
                 let _ = waiter.send(outcome.as_ref().map(Arc::clone).map_err(Clone::clone));

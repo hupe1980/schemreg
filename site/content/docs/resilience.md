@@ -89,7 +89,7 @@ on Karapace.
 | `is_not_found` | Error codes 40401/40402/40403, **and** a bare HTTP 404 from a proxy or a registry without the route |
 | `is_incompatible` | 40901, or Apicurio's `RuleViolationException` for a compatibility rule — well-formed, but the subject's policy forbids the change |
 | `is_invalid_schema` | 42201, 42209 — malformed, or over the registry's size limit |
-| `is_auth_error` | HTTP 401 / 403 |
+| `is_auth_error` | HTTP 401 or 403, token provider failure or refresh timeout |
 | `is_tls_error` | The TLS handshake was refused: unknown CA, no shared version, rejected client certificate |
 | `is_retryable` | Transport (not TLS), HTTP 429 and 5xx whatever the JSON body says, and the registry's `5xxxx` range |
 | `is_not_cached` | A synchronous `try_` method found its subject or schema cold — call `prepare` first |
@@ -104,8 +104,8 @@ backend cannot do that" apart from "the backend is down".
 
 ## Redirects and bounds
 
-Redirects are limited to 3. `reqwest` independently strips `Authorization` on
-cross-origin redirects, so credentials cannot follow a hostile `Location`.
+REST clients follow up to three redirects. Renewable token providers
+disable redirects. A 401 or 403 ends the request without replay.
 
 Request bodies are capped at 4 MiB and responses at 16 MiB, the latter enforced
 from `Content-Length` *before* reading and again while streaming. See
