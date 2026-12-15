@@ -30,7 +30,7 @@
         <p class="lede">{{ config.extra.subtitle }}</p>
 
         <div class="install">
-          <code id="install-cmd">cargo add {{ config.extra.crate_name }} --features confluent,avro</code>
+          <code id="install-cmd">cargo add {{ config.extra.crate_name }} <span>--features</span> confluent,avro</code>
           <button type="button" class="copy-btn" data-copy="#install-cmd" aria-label="Copy the install command">Copy</button>
         </div>
 

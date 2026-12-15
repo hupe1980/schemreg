@@ -22,7 +22,13 @@ case "$1" in
         ;;
     *) exit 2 ;;
 esac
-cargo "$toolchain" fuzz "$action" records -D -s none --features codecs "${inputs[@]}" -- \
+# Prebuilt cargo-fuzz can default to musl on a GNU runner.
+host=$(rustc "$toolchain" --print host-tuple)
+flags=(-D -s none --target "$host" --features codecs)
+if [[ "$1" == smoke ]]; then
+    cargo "$toolchain" fuzz build records "${flags[@]}"
+fi
+cargo "$toolchain" fuzz "$action" records "${flags[@]}" "${inputs[@]}" -- \
     -max_total_time="$seconds" -max_len=65536 -rss_limit_mb=1024 -timeout=5 2>&1 |
     awk '/^Done [0-9]+ runs in [0-9]+ second/ {print $1, $2, $3, $4, $5, "seconds"}' || {
         echo 'Decoder campaign failed. Reproduce locally with fuzz/run.sh and inspect fuzz/artifacts/records.' >&2
