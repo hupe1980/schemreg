@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.9", features = ["protobuf"] }
+//! schemreg = { version = "0.10", features = ["protobuf"] }
 //! ```
 //!
 //! # Why this module exists
@@ -265,7 +265,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
         self.cache
             .get(&subject)
             .map(|entry| entry.key)
-            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(subject))
     }
 
     fn frame<M: Message>(&self, key: SchemaKey, message: &M) -> Bytes {
@@ -296,7 +296,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
     /// Call it at startup: a [`LookupOnly`](SchemaResolution::LookupOnly)
     /// producer whose schema is not registered fails here rather than on its
     /// first record, and the synchronous [`try_encode`](Self::try_encode) works
-    /// from then on.
+    /// while the entry stays cached.
     ///
     /// # Errors
     ///

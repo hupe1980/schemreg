@@ -39,16 +39,25 @@ async fn main() -> Result<()> {
         framed.payload,
         [(framed.header_name, framed.header_value)],
     );
-    assert_eq!(decoder.try_decode_de::<Order>(record)?, order);
+    assert_eq!(decoder.try_decode_de::<Order>(record.clone())?, order);
     assert_eq!(registry.reads.load(Ordering::Relaxed), 2);
 
     // Recover outside the synchronous hook. A missing registration propagates.
+    decoder.clear_cache();
+    if let Err(miss) = decoder.try_decode_de::<Order>(record.clone()) {
+        let Some(writer) = miss.missing_schema_key() else {
+            return Err(miss);
+        };
+        decoder.prepare(writer).await?;
+        assert_eq!(decoder.try_decode_de::<Order>(record)?, order);
+    }
+
     encoder.invalidate_subject("orders-value");
     let miss = encoder.try_encode_ser(&order, "orders", side).unwrap_err();
-    assert!(miss.is_not_cached());
+    assert_eq!(miss.missing_subject(), Some("orders-value"));
     encoder.prepare("orders", side).await?;
     encoder.try_encode_ser(&order, "orders", side)?;
-    assert_eq!(registry.reads.load(Ordering::Relaxed), 3);
+    assert_eq!(registry.reads.load(Ordering::Relaxed), 4);
     println!(
         "orders-value · schema {key} · prefix and header round trips passed · zero registrations"
     );

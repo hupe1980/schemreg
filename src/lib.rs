@@ -88,9 +88,8 @@
 //! # Guarantees and non-guarantees
 //!
 //! - **Identifier immutability.** [`CachedSchemaRegistry`] caches
-//!   `get_schema_by_id` and `get_schema_by_guid` forever: a registry never
-//!   reassigns an ID, and a GUID is a fingerprint of the schema itself. It
-//!   never caches `get_latest_schema`, which can change at any moment.
+//!   `get_schema_by_id` and `get_schema_by_guid` without a TTL. Entries can be
+//!   evicted or invalidated. `get_latest_schema` always queries the backend.
 //! - **Bounded memory.** Every cache in the crate is bounded and evicts the
 //!   oldest entry on overflow. There is no unbounded map anywhere on a
 //!   message-driven path.
@@ -224,7 +223,7 @@ pub use cache::{
     CachedSchemaRegistry, DEFAULT_MAX_CACHE_ENTRIES, WARM_CACHE_CONCURRENCY, WarmCacheError,
 };
 pub use decoder::{DecodedMessage, SchemaFormat, SchemaMetadata, WireFormatDecoder};
-pub use error::{Result, SchemaRegError};
+pub use error::{CacheMiss, Result, SchemaRegError};
 pub use glue::{
     CachedGlueSchemaRegistry, DEFAULT_MAX_GLUE_CACHE_ENTRIES, DynGlueSchemaRegistryClient,
     GlueCompression, GlueDataFormat, GlueSchema, GlueSchemaRegistryClient, GlueSchemaVersionId,

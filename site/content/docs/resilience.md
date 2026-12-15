@@ -4,10 +4,8 @@ description = "Retry policy and error classification in schemreg: jittered expon
 weight = 8
 +++
 
-Retry is built in to every HTTP request the Confluent and Apicurio clients
-issue, and the classification it uses is the same one exposed to callers — so an
-outer retry loop never re-retries something already given up on for a permanent
-reason.
+Confluent and Apicurio clients retry transient HTTP failures. Check
+`is_retryable()` before adding another attempt at the application level.
 
 ## What is retried
 

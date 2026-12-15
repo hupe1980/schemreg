@@ -13,7 +13,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.9", features = ["avro"] }
+//! schemreg = { version = "0.10", features = ["avro"] }
 //! ```
 //!
 //! # Layered model
@@ -332,7 +332,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
     fn cached_entry(&self, subject: String) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get(&subject)
-            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(subject))
     }
 
     /// Return the cached identifier for `subject`, if it has been resolved.
@@ -366,7 +366,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
     /// Call it at startup: a [`LookupOnly`](SchemaResolution::LookupOnly)
     /// producer whose schema is not registered fails here rather than on its
     /// first record, and the synchronous [`try_encode`](Self::try_encode) works
-    /// from then on.
+    /// while the entry stays cached.
     ///
     /// # Errors
     ///

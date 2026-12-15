@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::types::SchemaKey;
+
 /// Wraps an `Arc<dyn Error>` so that `thiserror`'s `#[source]` attribute
 /// can chain it through the standard `std::error::Error::source()` API.
 ///
@@ -81,6 +83,26 @@ pub mod error_code {
 
     /// Inclusive range of `5xxxx` codes, all of which are transient.
     pub(crate) const SERVER_ERROR_RANGE: std::ops::RangeInclusive<i32> = 50000..=50999;
+}
+
+/// What a synchronous codec call needs before it can be retried.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CacheMiss {
+    /// Writer key from the selected header or payload prefix.
+    #[error(
+        "schema {0} is not cached; call `prepare(key).await` (or one async \
+             `decode`) before the synchronous `try_decode`"
+    )]
+    Schema(SchemaKey),
+    /// Subject resolved by the encoder's naming strategy.
+    #[error(
+        "subject '{0}' is not prepared; call `prepare(topic, target).await` \
+             (or one async `encode`) before the synchronous `try_encode`"
+    )]
+    Subject(String),
+    /// Custom error created with [`SchemaRegError::not_cached`].
+    #[error("{0}")]
+    Message(String),
 }
 
 /// The main error type for schema registry operations.
@@ -176,11 +198,11 @@ pub enum SchemaRegError {
     /// A synchronous `try_` call found no cached entry for the subject or
     /// schema it needed.
     ///
-    /// **Not** retryable — calling again changes nothing. Warm the cache with
-    /// `prepare(..).await`, or with one ordinary async `encode`/`decode`, and
-    /// the `try_` call succeeds from then on.
+    /// Inspect [`missing_schema_key`](Self::missing_schema_key) or
+    /// [`missing_subject`](Self::missing_subject). Prepare the entry
+    /// asynchronously before retrying. It can be evicted again.
     #[error("not cached: {0}")]
-    NotCached(String),
+    NotCached(CacheMiss),
 }
 
 impl SchemaRegError {
@@ -270,7 +292,7 @@ impl SchemaRegError {
     /// Create a not-cached error, for a synchronous call on a cold cache.
     #[cold]
     pub fn not_cached(message: impl Into<String>) -> Self {
-        Self::NotCached(message.into())
+        Self::NotCached(CacheMiss::Message(message.into()))
     }
 
     /// The subject an encoder's `try_` method needed was never resolved.
@@ -281,21 +303,34 @@ impl SchemaRegError {
         feature = "protobuf"
     ))]
     #[cold]
-    pub(crate) fn subject_not_prepared(subject: &str) -> Self {
-        Self::NotCached(format!(
-            "subject '{subject}' is not prepared; call `prepare(topic, target).await` \
-             (or one async `encode`) before the synchronous `try_encode`"
-        ))
+    pub(crate) fn subject_not_prepared(subject: String) -> Self {
+        Self::NotCached(CacheMiss::Subject(subject))
     }
 
     /// The writer schema a decoder's `try_` method needed was never fetched.
     #[cfg(any(feature = "avro", feature = "json"))]
     #[cold]
-    pub(crate) fn schema_not_cached(key: crate::types::SchemaKey) -> Self {
-        Self::NotCached(format!(
-            "schema {key} is not cached; call `prepare(key).await` (or one async \
-             `decode`) before the synchronous `try_decode`"
-        ))
+    pub(crate) fn schema_not_cached(key: SchemaKey) -> Self {
+        Self::NotCached(CacheMiss::Schema(key))
+    }
+
+    /// The missing writer ID or GUID on a decoder cache miss.
+    /// Pass it to `decoder.prepare(key).await` before retrying the record.
+    #[must_use]
+    pub fn missing_schema_key(&self) -> Option<SchemaKey> {
+        match self {
+            Self::NotCached(CacheMiss::Schema(key)) => Some(*key),
+            _ => None,
+        }
+    }
+
+    /// The resolved subject on an encoder cache miss.
+    #[must_use]
+    pub fn missing_subject(&self) -> Option<&str> {
+        match self {
+            Self::NotCached(CacheMiss::Subject(subject)) => Some(subject),
+            _ => None,
+        }
     }
 
     // ── Predicate helpers ─────────────────────────────────────────────────
@@ -559,6 +594,8 @@ mod tests {
         assert!(err.is_not_cached());
         assert!(!err.is_retryable());
         assert!(!err.is_not_found());
+        assert_eq!(err.missing_subject(), None);
+        assert_eq!(err.missing_schema_key(), None);
         assert!(err.to_string().contains("orders-value"));
         assert!(err.to_string().contains("prepare"));
     }

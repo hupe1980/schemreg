@@ -1,9 +1,4 @@
-# Zola configuration for the schemreg documentation site.
-#
-# Built and deployed by .github/workflows/pages.yml. Everything the site needs
-# is vendored under site/ — no theme, no CDN, no external font. That keeps the
-# page fast, keeps it working offline, and keeps a reader's browser from
-# announcing them to a third party on the way to a schema-registry guide.
+# GitHub Pages builds this self-contained Zola site.
 
 base_url = "https://hupe1980.github.io/schemreg"
 title = "schemreg"
@@ -51,7 +46,7 @@ index_format = "elasticlunr_javascript"
 tagline = "Rust schema registry client for Kafka"
 subtitle = "Encode and decode Avro, JSON Schema and Protobuf records with Confluent or Apicurio. Read and write AWS Glue frames with an optional SDK client."
 crate_name = "schemreg"
-crate_version = "0.9.0"
+crate_version = "0.10.0"
 repo = "https://github.com/hupe1980/schemreg"
 repo_branch = "main"
 docs_rs = "https://docs.rs/schemreg"

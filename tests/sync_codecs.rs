@@ -17,10 +17,10 @@ use bytes::Bytes;
 use prost_reflect::DescriptorPool;
 use prost_reflect::prost_types::Timestamp;
 use schemreg::{
-    AvroSchemaDecoder, AvroSchemaEncoder, ConfluentSchemaEncoder, EncodeTarget, JsonSchemaDecoder,
-    JsonSchemaEncoder, ProtobufSchemaDecoder, ProtobufSchemaEncoder, Result, Schema, SchemaId,
-    SchemaKey, SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaType, SchemaVersion,
-    SubjectNameStrategy, encode_wire_format,
+    AvroSchemaDecoder, AvroSchemaEncoder, ConfluentSchemaEncoder, EncodeTarget, HeaderFramed,
+    JsonSchemaDecoder, JsonSchemaEncoder, ProtobufSchemaDecoder, ProtobufSchemaEncoder, Result,
+    Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaRegError, SchemaRegistryClient,
+    SchemaType, SchemaVersion, SubjectNameStrategy, WireRecord, encode_wire_format,
 };
 use serde_json::json;
 
@@ -63,6 +63,13 @@ impl SchemaRegistryClient for Counting {
             Err(SchemaRegError::api(40403, format!("schema {id} not found")))
         }
     }
+    async fn get_schema_by_guid(&self, guid: SchemaGuid) -> Result<Arc<Schema>> {
+        self.hit();
+        let mut schema = (*self.schema).clone();
+        schema.guid = Some(guid);
+        schema.id = None;
+        Ok(Arc::new(schema))
+    }
     async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
         self.hit();
         Ok(Arc::clone(&self.schema))
@@ -97,6 +104,12 @@ fn assert_not_cached(err: &SchemaRegError, names: &str) {
     assert!(err.to_string().contains("prepare"), "{err}");
 }
 
+fn assert_cold_subject(err: &SchemaRegError, subject: &str) {
+    assert_not_cached(err, subject);
+    assert_eq!(err.missing_subject(), Some(subject));
+    assert_eq!(err.missing_schema_key(), None);
+}
+
 // ── Encoders ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -111,7 +124,7 @@ async fn encoder_avro_cold_then_prepared_then_invalidated() {
 
     // Cold: typed, permanent, and no registry call.
     let err = encoder.try_encode(order(), "orders", target).unwrap_err();
-    assert_not_cached(&err, "orders-value");
+    assert_cold_subject(&err, "orders-value");
     assert_eq!(
         registry.calls(),
         0,
@@ -179,6 +192,8 @@ fn encoder_strategy_errors_are_not_reported_as_not_cached() {
         .try_encode(&json!({"id": "o-1"}), "orders", EncodeTarget::Value)
         .unwrap_err();
     assert!(err.is_config_error(), "{err}");
+    assert_eq!(err.missing_subject(), None);
+    assert_eq!(err.missing_schema_key(), None);
 }
 
 #[tokio::test]
@@ -192,7 +207,7 @@ async fn encoder_json_cold_then_prepared() {
     let value = json!({"id": "o-1"});
     let target = EncodeTarget::Key;
 
-    assert_not_cached(
+    assert_cold_subject(
         &encoder.try_encode(&value, "orders", target).unwrap_err(),
         "orders-key",
     );
@@ -245,7 +260,7 @@ async fn encoder_protobuf_cold_then_prepared() {
     };
     let target = EncodeTarget::Value;
 
-    assert_not_cached(
+    assert_cold_subject(
         &encoder.try_encode(&ts, "ts", target).unwrap_err(),
         "ts-value",
     );
@@ -273,7 +288,7 @@ async fn encoder_confluent_cold_then_prepared() {
     let payload = Bytes::from_static(b"already-serialised");
     let target = EncodeTarget::Value;
 
-    assert_not_cached(
+    assert_cold_subject(
         &encoder
             .try_encode(&payload, "orders", None, target)
             .unwrap_err(),
@@ -305,6 +320,33 @@ async fn encoder_confluent_cold_then_prepared() {
 }
 
 // ── Decoders ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn cold_header_supplies_the_writer_key_for_one_background_fetch() {
+    let guid: SchemaGuid = "8f14e45f-ceea-467a-9575-0b7d1c9b1d8f".parse().unwrap();
+    for key in [SchemaKey::from(ID), SchemaKey::Guid(guid)] {
+        let registry = Counting::new(SchemaType::Avro, r#""string""#);
+        let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
+        let record = WireRecord::from(HeaderFramed::new(
+            EncodeTarget::Value,
+            key,
+            None,
+            Bytes::from_static(b"\x04ok"),
+        ));
+
+        let err = decoder.try_decode_de::<String>(record.clone()).unwrap_err();
+        assert_not_cached(&err, &key.to_string());
+        assert_eq!(err.missing_subject(), None);
+        let missing = err.missing_schema_key().unwrap();
+        assert_eq!(missing, key);
+        assert_eq!(registry.calls(), 0);
+
+        decoder.prepare(missing).await.unwrap();
+        assert_eq!(registry.calls(), 1);
+        assert_eq!(decoder.try_decode_de::<String>(record).unwrap(), "ok");
+        assert_eq!(registry.calls(), 1);
+    }
+}
 
 #[tokio::test]
 async fn decoder_avro_cold_then_warm_then_cleared() {
@@ -371,15 +413,39 @@ fn decoder_not_cached_message_carries_no_payload() {
         json.try_decode(framed.clone()).unwrap_err(),
     ] {
         assert!(err.is_not_cached(), "{err}");
-        assert!(!err.to_string().contains(MARKER), "{err}");
+        assert_eq!(err.missing_schema_key(), Some(SchemaKey::from(ID)));
+        assert!(!format!("{err} {err:?}").contains(MARKER));
     }
+}
+
+#[test]
+fn malformed_header_never_suggests_preparing_the_payload_prefix() {
+    let registry = Counting::new(SchemaType::Avro, AVRO_ORDER);
+    let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
+    let record = WireRecord::new(encode_wire_format(ID, b"")).with_schema_id_header(Bytes::new());
+    let err = decoder.try_decode(record).unwrap_err();
+    assert!(err.is_wire_format_error());
+    assert!(!err.is_not_cached());
+    assert_eq!(err.missing_schema_key(), None);
+    assert_eq!(err.missing_subject(), None);
+    assert_eq!(registry.calls(), 0);
 }
 
 #[tokio::test]
 async fn decoder_prepare_with_an_unknown_key_reports_the_registry_error() {
-    let decoder = AvroSchemaDecoder::new(Counting::new(SchemaType::Avro, AVRO_ORDER));
-    let err = decoder.prepare(SchemaId::new(999)).await.unwrap_err();
+    let registry = Counting::new(SchemaType::Avro, AVRO_ORDER);
+    let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
+    let framed = encode_wire_format(999u32, b"");
+    let cold = decoder.try_decode(framed.clone()).unwrap_err();
+    let key = cold.missing_schema_key().unwrap();
+    let err = decoder.prepare(key).await.unwrap_err();
     assert!(err.is_not_found(), "{err}");
+    assert_eq!(err.missing_schema_key(), None);
+    assert_eq!(
+        decoder.try_decode(framed).unwrap_err().missing_schema_key(),
+        Some(key)
+    );
+    assert_eq!(registry.calls(), 1);
 }
 
 #[tokio::test]

@@ -1,9 +1,9 @@
 # Public contract review
 
 Install cargo-semver-checks 0.51.0 and run `just api-contract` from a checkout
-with the v0.8.0 commit (124fa0ea3508fbdb786b1292f30f339f4111abba).
+with the v0.9.0 commit (fb7ef5fb2d9f80dd4b398942866973b2f82abb7f).
 Allow twenty minutes per cold check. A missing baseline, tool mismatch, failed
-consumer, API break or timeout holds the candidate. The command keeps reporting
+consumer, insufficient version bump or timeout holds the candidate. The command keeps reporting
 independent failures. Use the same compiler for both sides of each comparison.
 The initial review used rustc 1.100.1.
 

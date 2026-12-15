@@ -96,7 +96,7 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
         self.key_cache
             .get(&subject)
             .map(|key| *key)
-            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(subject))
     }
 
     fn header_frame(&self, key: SchemaKey, payload: Bytes, target: EncodeTarget) -> HeaderFramed {

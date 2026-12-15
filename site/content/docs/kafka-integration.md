@@ -1,13 +1,13 @@
 +++
-title = "Using it with a Kafka client"
-description = "Wire schemreg into a Kafka client — shown with krafka: encode before the send, decode after the poll, schema IDs in record headers, and error mapping at the boundary."
+title = "Kafka serialization in Rust with krafka"
+description = "Encode Kafka records with krafka, decode schema IDs from headers or prefixes, and handle cache misses outside synchronous callbacks."
 weight = 5
 +++
 
 `schemreg` produces and consumes [`bytes::Bytes`]. It is not a Kafka client and
 never talks to a broker — moving framed bytes to and from a topic is the
 client's job. The examples use [krafka](https://github.com/hupe1980/krafka)
-0.28, a pure-Rust async Kafka client; the pattern is the same for any client.
+0.33, a pure-Rust async Kafka client.
 
 [`bytes::Bytes`]: https://docs.rs/bytes/latest/bytes/struct.Bytes.html
 
@@ -76,9 +76,8 @@ and ID lookups then warm the same cache.
 
 ## Inside the client's serializer hooks
 
-krafka's `Serializer<T>` is synchronous. Every encoder and decoder has a
-cache-only `try_` twin of its async methods for exactly this: `prepare` the
-subject once at startup, then frame each record with pure CPU.
+krafka's `Serializer<T>` is synchronous. Prepare the subject at startup,
+then use the encoder's cache-only methods inside the hook.
 
 ```rust,ignore
 impl<T: Serialize, C: SchemaRegistryClient> Serializer<T> for AvroSerializer<C> {
@@ -92,13 +91,32 @@ impl<T: Serialize, C: SchemaRegistryClient> Serializer<T> for AvroSerializer<C> 
 encoder.prepare("orders", EncodeTarget::Value).await?;   // before the first send
 ```
 
-A subject that was not prepared fails with `is_not_cached()` — never a blocking
-lookup. The repository's `examples/krafka` also places the ID in a header.
+For a cold encoder, inspect `err.missing_subject()` before converting the
+error to a string. Prepare the original topic and target outside the hook.
+See `examples/krafka` for header placement.
 
-Decoders work the same way: `try_decode` succeeds once the writer schema is
-cached (`decoder.prepare(id).await` warms it). On the consumer side the writer
-IDs are not known in advance, so decoding after the poll with the async
-`decode`, as above, is usually simpler.
+## How do I defer a schema lookup?
+
+For an async consumer, use `decode_de` after polling. If decoding has to
+stay synchronous, keep the record for retry and send only the missing key
+to a worker. This example shows the two steps together.
+
+```rust,ignore
+let order = match decoder.try_decode_de::<Order>(record.clone()) {
+    Ok(order) => order,
+    Err(err) => {
+        let Some(key) = err.missing_schema_key() else {
+            return Err(err);
+        };
+        // Outside the synchronous callback, on the same decoder.
+        decoder.prepare(key).await?;
+        decoder.try_decode_de::<Order>(record)?
+    }
+};
+```
+
+The key comes from the selected header or prefix. A malformed header
+returns a framing error. If preparation fails, propagate the error.
 
 ## Error handling at the boundary
 
