@@ -11,9 +11,11 @@
   <p class="sidebar-head"><a href="{{ docs.permalink | safe }}">Documentation</a></p>
   <ul>
     {% for p in docs.pages %}
+    {% if not p.extra.legacy %}
     <li>
       <a href="{{ p.permalink | safe }}"{% if page and page.permalink == p.permalink %} aria-current="page"{% endif %}>{{ p.title }}</a>
     </li>
+    {% endif %}
     {% endfor %}
   </ul>
 

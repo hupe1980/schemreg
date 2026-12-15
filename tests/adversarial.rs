@@ -323,3 +323,16 @@ mod protobuf_adversarial {
         assert!(decode_protobuf_message_indexes(&[]).is_err());
     }
 }
+
+#[test]
+fn protobuf_rejects_extreme_zigzag_and_overflow_without_panicking() {
+    // The full-width odd value represents i64::MIN. Formatting its error
+    // must not negate i64::MIN, even with overflow checks enabled.
+    let mut raw = [0xff; 10];
+    raw[9] = 1;
+    assert!(schemreg::decode_protobuf_message_indexes(&raw).is_err());
+    // Truncating the tenth byte here would turn the count into zero.
+    raw.fill(0x80);
+    raw[9] = 2;
+    assert!(schemreg::decode_protobuf_message_indexes(&raw).is_err());
+}

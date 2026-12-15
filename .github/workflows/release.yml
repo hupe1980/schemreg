@@ -28,9 +28,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,zola@0.23.2,cargo-deny
+          tool: just,zola@0.23.2,cargo-deny,cargo-audit@0.22.1
       - run: just ci
       - run: just deny
+      - run: just audit
+        timeout-minutes: 15
+      - run: just conformance
+      - run: just registry-matrix
 
       - name: Verify the tag, Cargo.toml and CHANGELOG agree
         run: |

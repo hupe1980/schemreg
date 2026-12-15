@@ -100,8 +100,10 @@ pub enum SchemaResolution {
     /// **with the latest schema**: the encoder's value is resolved into it
     /// (Avro schema resolution — an added field takes its default), exactly as
     /// the Java serializer does. A value the latest schema cannot represent is
-    /// an encode error. JSON Schema and Protobuf payloads carry their own
-    /// structure, so they are written as the encoder's schema describes.
+    /// an encode error. Validated JSON must satisfy both the local and latest schemas.
+    /// Protobuf requires identical source text and no references because
+    /// message indexes depend on declaration order. Use LookupOnly for
+    /// imported schemas. Opaque bytes remain the caller's responsibility.
     ///
     /// Unlike the other two modes this is resolved once per subject and then
     /// cached; call [`invalidate_subject`] on the encoder to pick up a newer
@@ -200,7 +202,7 @@ pub(crate) fn subject_resolution_cancelled(subject: &String) -> SchemaRegError {
 ///
 /// Callers wrap this in their own bounded, coalescing cache; it performs the
 /// round-trips unconditionally.
-#[cfg(any(feature = "confluent", feature = "json", feature = "protobuf", test))]
+#[cfg(any(feature = "confluent", feature = "protobuf", test))]
 pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
     registry: &C,
     resolution: SchemaResolution,
@@ -270,6 +272,21 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
         }
         SchemaResolution::UseLatestVersion => {
             let latest = registry.get_latest_schema(subject).await?;
+            if latest.schema_type != schema_type {
+                return Err(SchemaRegError::config(format!(
+                    "latest schema is {}, expected {schema_type}",
+                    latest.schema_type
+                )));
+            }
+            if schema_type == SchemaType::Protobuf
+                && (latest.schema.as_ref() != schema
+                    || !latest.references.is_empty()
+                    || !references.is_empty())
+            {
+                return Err(SchemaRegError::not_supported(
+                    "latest Protobuf schema must have identical source and no references to preserve message indexes. Use LookupOnly for exact lookup",
+                ));
+            }
             let identity = ResolvedIdentity {
                 id: latest.id,
                 guid: latest.guid,

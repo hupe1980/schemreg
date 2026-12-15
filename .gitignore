@@ -48,3 +48,6 @@ __pycache__/
 
 # Notes for upstream crates (bug reports, feature requests); never committed.
 /FEEDBACK_*.md
+
+# Local Spec Kit and ThreatSpec skills for Codex.
+/.agents/skills/speckit-*/

@@ -1,7 +1,10 @@
 +++
 title = "Migrating to 0.7"
 description = "Upgrade path from schemreg 0.6.x to 0.7.0: decoders read schema-id headers first, TLS moves to rustls on aws-lc-rs with the OS trust store, and the MSRV becomes 1.94.1."
+in_search_index = false
 weight = 13
+[extra]
+legacy = true
 +++
 
 Three things move, and the compiler points at every call site but one (§3).

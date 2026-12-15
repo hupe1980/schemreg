@@ -992,6 +992,22 @@ impl ConfluentSchemaRegistryBuilder {
 
     /// Build the [`ConfluentSchemaRegistry`] client.
     pub fn build(self) -> Result<ConfluentSchemaRegistry> {
+        self.build_inner(None)
+    }
+
+    /// Build a client with short-lived bearer credentials. Requires HTTPS,
+    /// disables redirects and rejects other authentication settings.
+    pub fn build_with_token_provider(
+        self,
+        provider: crate::TokenProvider,
+    ) -> Result<ConfluentSchemaRegistry> {
+        self.build_inner(Some(Box::new(provider)))
+    }
+
+    fn build_inner(
+        self,
+        provider: Option<Box<crate::TokenProvider>>,
+    ) -> Result<ConfluentSchemaRegistry> {
         let url = normalize_url(
             self.url
                 .ok_or_else(|| SchemaRegError::config("schema registry URL is required"))?,
@@ -1020,7 +1036,11 @@ impl ConfluentSchemaRegistryBuilder {
             );
         }
 
+        if let Some(provider) = &provider {
+            provider.validate(&url, !matches!(self.auth, RegistryAuth::None))?;
+        }
         let client = HttpClient::with_config(HttpClientConfig {
+            provider,
             timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
             tls: self.tls,

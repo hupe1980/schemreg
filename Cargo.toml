@@ -1,26 +1,22 @@
 [package]
 name        = "schemreg"
-version     = "0.8.0"
+version     = "0.9.0"
 edition     = "2024"
 rust-version = "1.94.1"
 authors     = ["hupe1980"]
-description = "Async schema registry client for Kafka — Confluent (schema ID, GUID, and header framing), Apicurio v3, and AWS Glue"
+description = "Async Rust schema registry client for Kafka with Avro, JSON Schema and Protobuf codecs for Confluent and Apicurio, plus AWS Glue framing"
 license     = "MIT OR Apache-2.0"
 repository  = "https://github.com/hupe1980/schemreg"
 documentation = "https://docs.rs/schemreg"
 homepage    = "https://hupe1980.github.io/schemreg"
 readme      = "README.md"
 keywords    = ["kafka", "schema-registry", "confluent", "avro", "protobuf"]
-exclude     = ["/.github", "/conformance", "/site"]
+exclude     = ["/.github", "/conformance", "/site", "/fuzz"]
 categories  = ["encoding", "network-programming", "asynchronous"]
 
 [features]
 default          = []
-# Internal: `serde` impls on the public identifier types (SchemaId,
-# SchemaVersion, SchemaGuid). Enabled by every feature that speaks JSON to a
-# registry, so the derives follow `serde` rather than one particular backend.
-# Not documented as a user-facing knob; enable `confluent`, `apicurio`, `avro`,
-# or `json` instead.
+# Shared by codecs and REST clients that serialize identifiers.
 serde-impls      = ["dep:serde"]
 # Enable the built-in Confluent Schema Registry HTTP client and encoder.
 # The wire codec and WireFormatDecoder are always available without it.
@@ -33,33 +29,11 @@ confluent        = [
     "dep:percent-encoding",
     "dep:base64",
 ]
-# Enable Avro serialisation + Confluent wire-format framing via apache-avro.
-# Pairs AvroSchemaEncoder / AvroSchemaDecoder with any SchemaRegistryClient.
-# Does NOT require the `confluent` feature — the Confluent wire codec is
-# always available and the encoder/decoder accept any SchemaRegistryClient impl.
-# `serde_json` adds nothing to the tree here — `apache-avro` already depends on
-# it — and buys the ability to read a schema's declared name before parsing it,
-# which is what makes a reference closure de-duplicable.
 avro             = ["dep:apache-avro", "serde-impls", "dep:serde_json"]
-# Enable the AWS Glue Schema Registry SDK client.
-# The Glue wire-format codec (18-byte header, ZLIB) and all Glue types are
-# always available without this feature. Only the AWS SDK client
-# (AwsGlueSchemaRegistry) and ZLIB compression require it.
+# Uncompressed Glue framing is always available.
 glue             = ["dep:aws-sdk-glue", "dep:aws-config", "dep:flate2"]
-# Enable JSON Schema encode/decode + Confluent wire-format framing.
-# Uses jsonschema (draft 2020-12) for schema validation and serde_json for
-# serialisation. Pairs JsonSchemaEncoder / JsonSchemaDecoder with any
-# SchemaRegistryClient impl. Does NOT require the `confluent` feature.
 json             = ["dep:jsonschema", "serde-impls", "dep:serde_json"]
-# Enable Protobuf encode/decode + Confluent wire-format framing, including
-# automatic derivation of the message-index path from the message descriptor.
-# Uses prost for (de)serialisation and prost-reflect for descriptor reflection.
-# Does NOT require the `confluent` feature.
 protobuf         = ["dep:prost", "dep:prost-reflect"]
-# Enable the native Apicurio Registry v3 HTTP client.
-# Uses the /apis/registry/v3/ REST API endpoints directly (group + artifact ID
-# address model). Supports Avro, JSON Schema, and Protobuf artifact types.
-# Does NOT require the `confluent` feature.
 apicurio         = [
     "serde-impls",
     "dep:serde_json",
@@ -71,17 +45,9 @@ apicurio         = [
 ]
 
 [dependencies]
-# Async runtime
-# Only `sync` (oneshot channels for in-flight coalescing) and `time` (retry
-# back-off) are used by the library itself; transport runtime features come in
-# via reqwest / aws-config.
 tokio        = { version = "1", features = ["sync", "time"] }
 
-# Async utilities: bounded-concurrency stream combinators used by warm_cache.
-# `tokio::task::JoinSet` cannot replace this — warm_cache borrows `&self`, and
-# JoinSet requires `'static` futures, which would force an Arc-clone per call.
 futures      = { version = "0.3", default-features = false, features = ["alloc"] }
-
 
 # Zero-copy buffers
 bytes        = "1"
@@ -101,9 +67,9 @@ uuid         = { version = "1", default-features = false, features = ["std"] }
 # avro feature
 apache-avro  = { version = "0.23", default-features = false, optional = true }
 
-# confluent + avro feature (serde is shared)
+# Shared serialization dependencies
 serde        = { version = "1", features = ["derive"], optional = true }
-serde_json   = { version = "1", optional = true }
+serde_json   = { version = "1.0.157", optional = true }
 # TLS: rustls on aws-lc-rs with the platform verifier (OS trust store). The
 # same provider the AWS SDK uses, so a build with every backend links exactly
 # one crypto library. `ring` is banned in deny.toml.
@@ -131,7 +97,7 @@ tokio        = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow       = "1"
 wiremock = "0.6.5"
-serde_json = "1"
+serde_json = "1.0.157"
 prost-reflect = "0.16"
 parking_lot = "0.12"
 proptest = "1.11.0"
@@ -178,3 +144,17 @@ required-features = ["confluent"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "first_record"
+required-features = ["avro"]
+
+[[bench]]
+name = "codecs"
+harness = false
+required-features = ["avro", "json", "protobuf"]
+
+[[bench]]
+name = "contention"
+harness = false
+required-features = ["json"]

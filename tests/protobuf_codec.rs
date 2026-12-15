@@ -130,7 +130,7 @@ impl SchemaRegistryClient for MockRegistry {
             .ok_or_else(|| schemreg::SchemaRegError::api(40403, format!("schema {id} not found")))
     }
     async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
-        Err(schemreg::SchemaRegError::not_supported("n/a"))
+        self.get_schema_by_id(SchemaId::new(1)).await
     }
     async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
         Err(schemreg::SchemaRegError::not_supported("n/a"))
@@ -587,4 +587,45 @@ async fn java_produced_default_index_bytes_unframe() {
     assert_eq!(unframed.key, 42u32);
     assert_eq!(unframed.message_indexes, vec![0]);
     assert_eq!(&unframed.payload[..], b"\x0a\x03abc");
+}
+
+#[tokio::test]
+async fn latest_requires_the_same_self_contained_layout() {
+    let registry = Arc::new(MockRegistry::new());
+    let id = SchemaId::new(1);
+    let encoder = ProtobufSchemaEncoder::builder()
+        .registry(registry.clone())
+        .schema(PROTO_SOURCE)
+        .descriptor(descriptor("shop.Order"))
+        .resolution(schemreg::SchemaResolution::UseLatestVersion)
+        .build()
+        .unwrap();
+    let schema = Schema::new(id, SchemaType::Protobuf, PROTO_SOURCE);
+    for changed in [
+        Schema::new(
+            id,
+            SchemaType::Protobuf,
+            PROTO_SOURCE.replace("message Order", "message Prior {} message Order"),
+        ),
+        schema
+            .clone()
+            .with_references(vec![SchemaReference::new("other.proto", "other", 1i32)]),
+    ] {
+        registry.schemas.lock().insert(id, changed);
+        let err = encoder
+            .prepare("orders", EncodeTarget::Value)
+            .await
+            .unwrap_err();
+        assert!(err.is_not_supported() && !err.is_retryable());
+        assert_eq!(encoder.cached_subject_count(), 0);
+    }
+    registry.schemas.lock().insert(id, schema);
+    assert_eq!(
+        encoder
+            .prepare("orders", EncodeTarget::Value)
+            .await
+            .unwrap(),
+        id
+    );
+    assert_eq!(registry.register_calls(), 0);
 }

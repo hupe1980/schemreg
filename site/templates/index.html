@@ -53,11 +53,10 @@
   <!-- ── Wire formats ───────────────────────────────────────────────── -->
   <section class="band" aria-labelledby="formats-h">
     <div class="wrap">
-      <h2 id="formats-h">Four framings, one decode path</h2>
+      <h2 id="formats-h">How does Kafka carry a schema ID?</h2>
       <p class="section-lede">
-        A Kafka record names its schema in whichever way its <em>producer</em> chose.
-        A consumer cannot know in advance, so decoding reports which one it found
-        instead of committing to either.
+        Confluent stores an ID or GUID in the payload prefix or a Kafka header.
+        AWS Glue uses an 18-byte prefix with a schema version UUID.
       </p>
 
       <div class="format-grid">
@@ -94,10 +93,8 @@
       <div>
         <h2 id="producers-h">Producers that never write to your registry</h2>
         <p class="section-lede">
-          The default registers schemas — the same default the Confluent Java
-          serdes ship, and the same one that quietly creates a production version
-          the first time a developer's local schema drifts. One setting turns that
-          into a startup failure instead.
+          Use <code>LookupOnly</code> for a read-only producer. Call
+          <code>prepare</code> at startup to detect missing schemas before sending.
         </p>
         <ul class="checklist">
           {% for item in section.extra.producer_points %}
@@ -138,14 +135,10 @@
   <section class="band" aria-labelledby="trust-h">
     <div class="wrap split">
       <div>
-        <h2 id="trust-h">Conformance is verified, not asserted</h2>
+        <h2 id="trust-h">How is compatibility tested?</h2>
         <p class="section-lede">
-          A golden vector written from the same misreading as the implementation
-          agrees with it perfectly — and disagrees with every other Kafka client.
-          So the Confluent framings are pinned against bytes produced by the
-          official <code>confluent-kafka-python</code> serializers, decoded
-          <em>and</em> re-encoded byte-identically, across every message-index
-          shape.
+          Tests compare Confluent frames with Python reference bytes and
+          cross-read Rust and AWS Java frames with and without ZLIB.
         </p>
         <p class="cta-row">
           <a class="btn" href="{{ get_url(path='@/docs/testing.md') | safe }}">Testing strategy</a>
@@ -165,8 +158,8 @@
   <!-- ── Close ──────────────────────────────────────────────────────── -->
   <section class="band closing">
     <div class="wrap center">
-      <h2>Start with the quick start</h2>
-      <p class="section-lede">Encode, frame, and decode a record in about thirty lines — against a real registry or an in-memory stub.</p>
+      <h2>Try an offline round trip</h2>
+      <p class="section-lede">Run the Avro example without a broker, credentials or registry service.</p>
       <p class="cta-row center-row">
         <a class="btn btn-primary" href="{{ get_url(path='@/docs/quickstart.md') | safe }}">Quick start</a>
         <a class="btn" href="{{ config.extra.docs_rs }}" rel="external noopener">API reference</a>

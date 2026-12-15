@@ -4,156 +4,72 @@ description = "Measured numbers for wire-format decoding, cache hits, Protobuf i
 weight = 10
 +++
 
-Medians from one `just bench` run on an Apple M4 Pro laptop, 2026-11-09, 0.7.0.
-Absolute numbers move a few percent between runs on a laptop; the *shapes* —
-flat in payload size, flat in schema size — are the claims.
+## How do I avoid registry calls on the hot path?
 
-## Decode is O(1) in payload size
+Call `prepare` at startup. Use a synchronous `try_` method in the Kafka
+callback. On `is_not_cached()`, prepare asynchronously before retrying.
+A warm cache removes network I/O. Serialization, validation and allocation
+still cost CPU.
 
-| Payload | `decode_wire_format` | `decode_wire_format_bytes` |
-|---|---|---|
-| 64 B | 5.00 ns | 9.59 ns |
-| 1 KiB | 5.13 ns | 8.43 ns |
-| 64 KiB | 5.58 ns | 9.35 ns |
+For framing alone, `decode_wire_format` borrows the payload. Reading a
+Confluent prefix takes constant time in the size of the payload.
+Protobuf indexes, Glue decompression and typed decoding add separate work.
 
-Flat across three orders of magnitude — nothing is copied. The `Bytes` variant
-costs ~4 ns more for the refcount bump and is likewise size-independent.
+## Size the caches
 
-`encode` does scale (29 ns → 844 ns from 64 B to 64 KiB): that is the one
-unavoidable `memcpy` of the payload into the framed buffer.
+- `CachedSchemaRegistry` defaults to 1,000 entries per ID or GUID cache.
+  Both indexes can share one `Arc<Schema>`.
+- `max_subject_cache_entries` limits each encoder separately. Size it for
+  the number of active subjects.
+- `warm_cache` fetches up to 16 IDs concurrently. Successful entries survive
+  a partial failure.
+- Use `max_concurrent_requests` to limit requests for distinct keys.
+  Concurrent misses on the same key share one fetch.
 
-## Cache hits are O(1) in schema size
+## Measure the complete record
 
-| Schema text | Cache hit |
-|---|---|
-| 64 B | 23.5 ns |
-| 4 KiB | 23.1 ns |
-| 64 KiB | 23.9 ns |
+```sh
+cargo bench --locked --features avro,json,protobuf --bench codecs
+```
 
-This is the `Arc<str>` design paying off. `Schema` holds `Arc<str>` for the
-schema text and the subject, and clients return `Arc<Schema>`, so serving a
-64 KiB schema costs one atomic increment — identical to a 64-byte one.
+This suite uses an offline lookup-only registry, prebuilt inputs and a warm
+subject. Compare prefix and header production, asynchronous encode, and
+prepared decode for a 64 B, 1 KiB or 64 KiB string field. JSON runs with
+validation enabled and disabled. A read counter checks that the measured
+warm loops never contact the registry. Throughput is in records per second.
+Compare the same workload, compiler and host. These timings exclude the broker,
+registry latency and process startup. The separate 1 KiB preparation cells
+invalidate the subject on every iteration and include one offline lookup. Criterion estimates are not per-record p99s.
 
-A regression here shows up as this benchmark scaling with schema size, which
-means a `String` clone has crept back in.
+## Contention and allocations
 
-## Detection is 1–2 ns
+Run `just contention` on an idle host. Each of 1, 4 and 16 workers samples
+4,096 prepared JSON encodes of one shared 1 KiB string after a start barrier.
+The CSV reports per-call p50, p95 and p99 including timing overhead, validation,
+allocation and buffer drop. Compare the same CPU allocation across revisions.
+The test also checks that the shared encoder performed exactly one lookup.
 
-| Input | Time |
-|---|---|
-| Confluent frame | 2.42 ns |
-| Unknown bytes | 1.51 ns |
-| Truncated header | 1.38 ns |
+For allocations, build with `cargo bench --locked --features avro,json,protobuf
+--bench contention --no-run` and pass the reported executable to Heaptrack
+on Linux or Instruments Allocations on macOS. Filter stacks to the encoder
+to separate runtime setup from record allocations. Compare allocation counts
+and bytes independently of timings. Profiled wall time includes instrumentation.
 
-It reads at most 18 bytes, returns `Copy` values and never allocates — a truncated or
-hostile frame costs no more than a valid one.
+## Compare benchmark results
 
-## Protobuf index handling
+Alternate the two checkouts on the same idle host. Keep the toolchain,
+features, benchmark code and CPU settings fixed. Save the raw Criterion
+directories under one target directory. For example, run the following for
+the first control and repeat with candidate1, control2, candidate2, control3
+and candidate3 as baseline names.
 
-| Path | Encode | Decode index |
-|---|---|---|
-| `[0]` (optimised) | 52.1 ns | 17.5 ns |
-| `[2]` | 42.9 ns | 18.5 ns |
-| `[1, 0]` | 45.8 ns | 19.6 ns |
-| `[2, 1, 4, 0]` | 50.8 ns | 21.3 ns |
+```sh
+cargo bench --locked --features avro,json,protobuf --bench codecs -- \
+  'codec/1024/json/prepared' --save-baseline control1
+python3 conformance/compare_benchmarks.py target/criterion/codec_1024/json_prepared control candidate
+```
 
-## Coalescing scales sub-linearly
-
-Tasks racing for one uncached schema ID, including `tokio::spawn` overhead:
-
-| Concurrent tasks | Total | Per task |
-|---|---|---|
-| 1 | 8.16 µs | 8.16 µs |
-| 8 | 9.08 µs | 1.14 µs |
-| 64 | 19.8 µs | 0.31 µs |
-| 256 | 85.6 µs | 0.33 µs |
-
-Per-task cost *falls* as concurrency rises and then flattens — the contended
-section is a `HashMap` lookup plus a channel push, and one backend call is
-amortised across every waiter. Contention is not the bottleneck; the network
-call the coalescer avoids is three to four orders of magnitude larger.
-
----
-
-## Allocation profile
-
-Cache-hit decode path, from raw `Bytes` to `DecodedMessage`:
-
-| Step | Allocations |
-|---|---|
-| `detect_wire_format` | 0 |
-| `data.slice(offset..)` | 0 — refcount bump |
-| `get_schema_by_key` via `dyn` | 1 — `Box::pin` for the erased future |
-| Cache hit | 0 |
-| Protobuf index parse *(Protobuf only)* | 1 — `Vec<u32>` |
-| **Total** | **1** (Avro/JSON), **2** (Protobuf) |
-
-The one allocation is the erased-future box, and only callers who chose
-`Arc<dyn DynSchemaRegistryClient>` pay it. Generic callers monomorphize with
-zero boxing.
-
----
-
-## Sizing the caches
-
-Every cache defaults to 1 000 entries with FIFO eviction. At a 2 KiB schema that
-is ~2.1 MiB.
-
-`CachedSchemaRegistry` keeps two of them — one keyed by schema ID, one by schema
-GUID — because a record may name either and the mapping between them is not
-known locally. Both hold the same `Arc<Schema>`, so a schema reachable by both
-identifiers costs one pointer extra, not a second copy of the text.
-
-| Entries | Approximate footprint |
-|---|---|
-| 1 000 (default) | ~2.1 MiB |
-| 10 000 | ~21 MiB |
-| 100 000 | ~212 MiB |
-
-Raise it with `with_max_entries` when the schema-ID cardinality of your *stream*
-genuinely exceeds the default — a compacted topic replayed from the beginning, or
-a multi-tenant topic where each tenant registers its own schema.
-
-FIFO rather than LRU is deliberate. Tracking recency means taking a write lock
-on every *read*, which is the wrong trade for a cache whose working set — the
-schemas a service actually uses — normally sits far below the bound, and where a
-miss costs one idempotent round-trip. FIFO is O(1) on a `VecDeque` and needs
-only the write path.
-
-### Producer-side caches
-
-The `subject → schema ID` maps inside each encoder are bounded separately
-(`max_subject_cache_entries`, default 1 000). They are keyed by subject, so they
-are normally bounded by your topic set rather than by traffic. The exception is a
-`SubjectNameStrategy::Custom` that derives subjects from message *content* —
-size that one deliberately.
-
----
-
-## Tuning concurrency
-
-- **`warm_cache`** runs at most 16 fetches concurrently with no per-batch
-  barrier, so one slow schema does not stall the others. Failures are collected,
-  not fatal: successful IDs stay cached.
-- **Apicurio subject lookups cost two requests** — version metadata, then
-  content — because Registry v3 removed the headers that carried a version's
-  identity. `get_schema_by_id` is one request, and it is the one on the
-  consumer hot path.
-- **`max_concurrent_requests`** caps in-flight requests per client. Coalescing
-  already collapses concurrent misses for the *same* ID; this bounds the other
-  case — a cold start fanning out to thousands of *distinct* IDs, where each miss
-  opens a socket.
-- **`pool_max_idle_per_host`** controls connection reuse.
-
----
-
-## Deliberate trade-offs
-
-Three optimisations are available and declined, because each buys less than it
-costs against a network round-trip:
-
-| Not done | Would save | Costs |
-|---|---|---|
-| `SmallVec` for Protobuf index paths | one allocation per message | a dependency, for a stack-vs-heap difference visible only under a profiler |
-| A generic `WireFormatDecoder<C>` | the erased-future box | a type parameter on every struct holding a decoder |
-| A faster hasher | a few ns per lookup | `SchemaId` is a `u32` and `SchemaGuid` is 16 bytes; SipHash over either is noise |
+Record the two revisions, lockfile digests, compiler and host with the raw
+captures. The script flags a review when all three candidate medians are at
+least 20% slower. Missing data fails the comparison. This local review
+threshold is independent of CI smoke checks.

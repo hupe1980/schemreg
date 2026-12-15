@@ -1,29 +1,11 @@
 +++
 title = "Security"
-description = "Threat model and controls: credential handling, path-traversal defence, TLS posture, denial-of-service bounds, schema-reference traversal, and supply-chain gates."
+description = "Configure HTTPS, bearer token refresh, private certificate authorities and mutual TLS for Rust schema registry clients. Check request and decoder limits."
 weight = 9
 +++
 
-What this crate defends against, how, and what it deliberately does not.
-
-## Threat model
-
-`schemreg` sits between your application and a schema registry. It handles two
-kinds of untrusted input:
-
-1. **Message bytes off a Kafka topic** — fully attacker-controlled if any
-   producer is compromised or if the topic is multi-tenant.
-2. **Registry responses** — trusted less than they look; a compromised or
-   misconfigured registry, or anything on the path to it, can return arbitrary
-   bytes. Note that a registry response can also *direct further requests*: a
-   schema's `references` list names other subjects to fetch, so the response is
-   an input to a traversal, not just a value.
-
-And one kind of caller-supplied input that is often attacker-influenced without
-anyone noticing: **subject names**, which are frequently derived from topic
-names, tenant identifiers, or request fields.
-
----
+Use HTTPS and grant the producer only the permissions it needs.
+Treat Kafka bytes, registry responses and subject names as untrusted input.
 
 ## Credentials
 
@@ -42,13 +24,8 @@ names, tenant identifiers, or request fields.
 Basic/Bearer credentials over `http://` are a **hard error** for any
 non-loopback host, and a warning for `localhost`, `127.0.0.0/8`, and `::1`.
 
-This is the same "potentially trustworthy origin" rule browsers apply: loopback
-traffic never leaves the machine, so there is no network on which to intercept
-it — and `http://localhost:8081` with basic auth is the standard
-docker-compose setup.
-
-A private-range address like `10.0.0.5` is **not** exempt. It is still a real
-network with real switches.
+Private network addresses are not exempt. Renewable providers require
+HTTPS even on loopback.
 
 ### What zeroization does not do
 
@@ -103,8 +80,7 @@ performs those checks, so a route added later cannot skip them by calling
 | Refused handshake | `SchemaRegError::Tls` — `is_tls_error()` is true, `is_retryable()` is **false**: an untrusted certificate does not become trusted on the next attempt |
 | Bypass | none. `grep -rn "danger_accept_invalid" src/` returns nothing — not even feature-gated |
 
-Redirects are bounded to 3, and reqwest strips `Authorization` on cross-origin
-redirects, so credentials cannot follow a hostile `Location`.
+The default client follows up to three redirects. Token providers disable redirects.
 
 ```rust,ignore
 use schemreg::{ConfluentSchemaRegistry, tls::{Certificate, Identity}};
@@ -120,24 +96,6 @@ let registry = ConfluentSchemaRegistry::builder()
 `schemreg::tls` re-exports reqwest's `Certificate` and `Identity`, so none of
 this needs a direct `reqwest` dependency.
 
-### FIPS
-
-aws-lc-rs has a FIPS 140-3 validated mode, but building it needs CMake and Go,
-so schemreg does not switch it on. An application that must run FIPS-validated
-crypto enables `aws-lc-rs/fips` in its own build and installs
-`rustls::crypto::default_fips_provider()` as the process default before
-building any client.
-
-### Every handshake option is tested against a real server
-
-`tests/tls.rs` runs an in-process rustls server with a CA generated per test:
-trust-only accepts its CA and rejects any other, an added root extends the OS
-store, a TLS 1.2-only server is accepted by default and refused under
-`require_tls13`, mutual TLS fails without the identity and succeeds with it, and
-a refused handshake is attempted exactly once even with retries enabled.
-
----
-
 ## Denial of service
 
 | Vector | Control |
@@ -151,71 +109,49 @@ a refused handshake is attempted exactly once even with retries enabled.
 | Unbounded cache growth | Every cache is bounded (default 1 000 entries) with FIFO eviction |
 | Oversized subject | 512 bytes |
 | Retry amplification | Bounded attempts, capped delay, `Retry-After` honoured, **jittered** back-off |
-| Connection exhaustion | `max_concurrent_requests` on both builders; coalescing collapses same-ID bursts |
+| Connection exhaustion | `max_concurrent_requests` on both REST builders |
 | JSON Schema remote `$ref` | `jsonschema` is built without `resolve-http`, **and** the retriever this crate installs answers only from schemas already fetched via the registry's own `references` list — compilation cannot make outbound requests (no SSRF) |
 
-### Schema-reference traversal
+### How are schema references resolved?
 
-Resolving a schema that uses the `references` mechanism means following a graph
-the **registry** controls. Three bounds keep that from becoming a
-denial-of-service against the client, and they apply identically to the Avro and
-the JSON Schema resolver:
-
-- a visited set keyed by `(subject, version)`, so a cycle `A → B → A`
-  terminates and a diamond is fetched once rather than once per path;
-- a depth cap of 32, which no real schema graph approaches;
-- a total cap of 256 resolved schemas.
-
-Nothing in the Confluent API forbids a cycle, so this is a real shape a registry
-can be made to return, not a theoretical one.
-
-For JSON Schema, bounding the traversal to the registry's own reference list is
-also what closes the SSRF path. A `$ref` is a URI, and a permissive resolver
-would fetch it. The retriever installed here has no network access: it answers
-from the fetched closure and from documents the caller supplied to
-`dependencies`, and errors on anything else.
-
-### Producer write permissions
-
-`SchemaResolution::AutoRegister` is the default and needs `Subject:Write` — a
-usability default, not a security one: a producer holding write credentials
-creates schema versions the moment its local schema drifts.
-[`LookupOnly`](@/docs/producers.md) needs only `Subject:Read` and turns that
-drift into a startup failure. Where the registry is a governance boundary, grant
-read-only credentials and set it.
-
-### Retry jitter
-
-Without jitter, every client that saw the same 503 retries at exactly 100 ms,
-200 ms, 400 ms — reconverging into synchronised waves that hit the registry
-while it is recovering. Back-off uses **equal jitter** (`temp/2 + random(0,
-temp/2)`), which spreads clients out while keeping a meaningful minimum delay.
-
-A server-supplied `Retry-After` is never jittered and never shortened — the
-server asked for at least that long — but it *is* clamped to `max_backoff`, so a
-hostile or mistaken `Retry-After: 86400` cannot wedge the caller.
-
----
-
-## Supply chain
-
-| Gate | Status |
-|---|---|
-| `cargo deny check` | advisories, licences, bans, sources — **with `all-features`** |
-| `cargo audit --deny warnings` | every push and pull request |
-| Licence policy | permissive-only allow-list, every entry comment-justified |
-| Duplicate versions | denied, with justified skips naming the upstream cause |
-| Wildcard versions | denied |
-| Yanked crates | denied |
-| Source registry | crates.io only; git and path dependencies rejected |
-| `Cargo.lock` | committed; the MSRV job builds `--locked` |
-
-With every backend optional, `cargo deny` on the *default* feature set scans
-almost nothing. `[graph] all-features = true` is what makes the gate real.
-
----
+The registry client follows declared subjects and versions. A visited set
+prevents repeated fetches in cycles and diamonds. JSON Schema validation
+uses only supplied documents and declared dependencies. Supply the exact
+URI or relative path. A matching filename in another directory is insufficient.
 
 ## Reporting
 
 Open a private security advisory on the GitHub repository. Please do not file a
 public issue for anything that looks exploitable.
+
+## Short-lived bearer tokens
+
+Use `build_with_token_provider` on either REST builder when your identity system issues
+expiring tokens. Your callback acquires the token. Pass its remaining lifetime
+at the moment you construct the lease.
+
+```rust
+use schemreg::{AccessToken, ConfluentSchemaRegistry, TokenProvider};
+
+let provider = TokenProvider::new(|| async {
+    let (secret, remaining) = issue_registry_token().await?;
+    AccessToken::new(secret, remaining)
+});
+let registry = ConfluentSchemaRegistry::builder()
+    .url("https://registry.example.com")
+    .build_with_token_provider(provider)?;
+```
+
+Here `issue_registry_token` is application code returning the raw token and a
+`std::time::Duration`. For Confluent Cloud, set `logical_cluster` and optionally
+`identity_pool` on the provider. The client sends only those typed routing fields.
+
+Refresh starts on the first request within 30 seconds of expiry, or halfway
+through a shorter lease. Concurrent callers share the refresh. The default
+deadline is ten seconds. Configure it with `refresh_timeout`. Failures are
+redacted, have no HTTP status and satisfy `is_auth_error()`. A cancelled
+leader wakes waiters. A later request can start a fresh attempt.
+
+Provider mode requires HTTPS even on loopback, refuses static credentials
+and disables redirects. A 401 or 403 is returned without replay. Prepared
+codec calls do no I/O and cannot trigger refresh.

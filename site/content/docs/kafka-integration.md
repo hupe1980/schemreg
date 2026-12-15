@@ -115,3 +115,15 @@ Classify with the predicates, not by message text:
 
 On the consumer side, a record that fails permanently should be skipped (or
 routed to a dead-letter topic) rather than retried, or it stalls its partition.
+
+## Choose the side before decoding
+
+| Kafka input | Prefix framing | Header framing |
+|---|---|---|
+| Key | Pass the complete key bytes | Use `EncodeTarget::Key` and `__key_schema_id` |
+| Value | Pass the complete value bytes | Use `EncodeTarget::Value` and `__value_schema_id` |
+
+Branch on the optional value before constructing a record. A null value on
+a compacted topic is a tombstone. Skip value decoding and process the key
+independently. A present empty byte string still goes through framing and
+codec checks. It can be a valid header-framed payload.

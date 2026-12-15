@@ -1475,6 +1475,22 @@ impl ApicurioSchemaRegistryBuilder {
 
     /// Build the [`ApicurioSchemaRegistry`] client.
     pub fn build(self) -> Result<ApicurioSchemaRegistry> {
+        self.build_inner(None)
+    }
+
+    /// Build a client with short-lived bearer credentials. Requires HTTPS,
+    /// disables redirects and rejects other authentication settings.
+    pub fn build_with_token_provider(
+        self,
+        provider: crate::TokenProvider,
+    ) -> Result<ApicurioSchemaRegistry> {
+        self.build_inner(Some(Box::new(provider)))
+    }
+
+    fn build_inner(
+        self,
+        provider: Option<Box<crate::TokenProvider>>,
+    ) -> Result<ApicurioSchemaRegistry> {
         let raw_url = self.url.ok_or_else(|| {
             SchemaRegError::config("ApicurioSchemaRegistryBuilder: URL is required")
         })?;
@@ -1496,7 +1512,11 @@ impl ApicurioSchemaRegistryBuilder {
                  acceptable for local development, never for a deployed registry"
             );
         }
+        if let Some(provider) = &provider {
+            provider.validate(&url, !matches!(self.auth, ApicurioAuth::None))?;
+        }
         let client = HttpClient::with_config(HttpClientConfig {
+            provider,
             timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
             tls: self.tls,

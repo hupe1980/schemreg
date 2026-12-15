@@ -13,7 +13,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.7", features = ["avro"] }
+//! schemreg = { version = "0.9", features = ["avro"] }
 //! ```
 //!
 //! # Layered model

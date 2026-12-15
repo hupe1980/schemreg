@@ -17,7 +17,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.7", features = ["json"] }
+//! schemreg = { version = "0.9", features = ["json"] }
 //! ```
 //!
 //! # Layered model
@@ -77,7 +77,7 @@ use serde_json::Value;
 use crate::cache_inner::InMemoryCache;
 use crate::error::{Result, SchemaRegError};
 use crate::resolver::{
-    DEFAULT_MAX_SUBJECT_CACHE_ENTRIES, Framing, SchemaResolution, resolve_schema_key,
+    DEFAULT_MAX_SUBJECT_CACHE_ENTRIES, Framing, SchemaResolution, resolve_subject_schema,
     subject_resolution_cancelled,
 };
 use crate::subject::SubjectNameStrategy;
@@ -111,43 +111,23 @@ const MAX_REFERENCES: usize = 256;
 ///
 /// `jsonschema` resolves a relative `$ref` against a base URI before asking the
 /// retriever, so `"address.json"` arrives as `json-schema:///address.json`.
-/// Every dependency is therefore indexed twice — under its declared name and
-/// under that name's final path segment — and lookup tries the full URI first,
-/// then its final segment.
+/// Strip only the library's synthetic base. Distinct origins or directories
+/// must never share schemas just because their file names match.
 #[derive(Debug, Default)]
 struct ReferenceSet {
     by_key: std::collections::HashMap<String, Value>,
 }
 
 impl ReferenceSet {
-    fn is_empty(&self) -> bool {
-        self.by_key.is_empty()
-    }
-
-    /// Index `schema` under `name` and under `name`'s final path segment.
+    /// Index `schema` under its declared reference name.
     ///
     /// The same document arriving twice — a diamond, or one schema registered
     /// under two subjects — is one document. Two *different* documents under
     /// one name are rejected: a `$ref` resolves to exactly one thing, and
     /// keeping whichever landed last would validate against a document the
     /// author never named.
-    ///
-    /// The final-segment index is different, and keeps first-wins: distinct
-    /// URIs routinely end in the same file name, and that collision is
-    /// expected rather than a contradiction.
     fn insert(&mut self, name: &str, schema: Value) -> Result<()> {
-        if self.by_key.len() >= MAX_REFERENCES * 2 {
-            return Err(SchemaRegError::config(format!(
-                "JSON Schema pulls in more than {MAX_REFERENCES} referenced schemas"
-            )));
-        }
-        if let Some(tail) = last_segment(name)
-            && tail != name
-        {
-            self.by_key
-                .entry(tail.to_string())
-                .or_insert(schema.clone());
-        }
+        let full = self.by_key.len() >= MAX_REFERENCES;
         match self.by_key.entry(name.to_string()) {
             std::collections::hash_map::Entry::Occupied(existing) => {
                 if *existing.get() != schema {
@@ -160,6 +140,11 @@ impl ReferenceSet {
                 }
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
+                if full {
+                    return Err(SchemaRegError::config(format!(
+                        "JSON Schema pulls in more than {MAX_REFERENCES} referenced schemas"
+                    )));
+                }
                 slot.insert(schema);
             }
         }
@@ -169,13 +154,8 @@ impl ReferenceSet {
     fn lookup(&self, uri: &str) -> Option<&Value> {
         self.by_key
             .get(uri)
-            .or_else(|| self.by_key.get(last_segment(uri)?))
+            .or_else(|| self.by_key.get(uri.strip_prefix("json-schema:///")?))
     }
-}
-
-/// The part of `s` after the last `/`, if there is one.
-fn last_segment(s: &str) -> Option<&str> {
-    s.rsplit_once('/').map(|(_, tail)| tail)
 }
 
 impl jsonschema::Retrieve for ReferenceSet {
@@ -210,10 +190,8 @@ impl jsonschema::Retrieve for ReferenceSet {
 fn compile_schema_with_refs(schema_str: &str, refs: ReferenceSet) -> Result<Validator> {
     let schema: Value = serde_json::from_str(schema_str)
         .map_err(|e| SchemaRegError::config(format!("invalid JSON Schema (parse): {e}")))?;
-    if refs.is_empty() {
-        return jsonschema::validator_for(&schema)
-            .map_err(|e| SchemaRegError::config(format!("invalid JSON Schema (compile): {e}")));
-    }
+    // A downstream crate can enable HTTP/file support via feature unification.
+    // Always install our closed retriever, even for an empty reference set.
     jsonschema::options()
         .with_retriever(refs)
         .build(&schema)
@@ -265,6 +243,11 @@ async fn collect_reference_closure<C: SchemaRegistryClient>(
             continue;
         }
 
+        if visited.len() > MAX_REFERENCES {
+            return Err(SchemaRegError::config(format!(
+                "JSON Schema pulls in more than {MAX_REFERENCES} referenced schemas"
+            )));
+        }
         let referenced = registry
             .get_schema_by_version(&reference.subject, reference.version)
             .await?;
@@ -278,33 +261,37 @@ async fn collect_reference_closure<C: SchemaRegistryClient>(
         ))
         .await?;
 
-        let value: Value = serde_json::from_str(&referenced.schema).map_err(|e| {
-            SchemaRegError::config(format!(
-                "referenced schema '{}' (subject '{}') is not valid JSON: {e}",
-                reference.name, reference.subject
-            ))
-        })?;
-        out.insert(&reference.name, value)?;
+        let value: Value = serde_json::from_str(&referenced.schema)
+            .map_err(|_| SchemaRegError::config("invalid JSON in registry reference"))?;
+        out.insert(&reference.name, value)
+            .map_err(|_| SchemaRegError::config("conflicting registry references"))?;
     }
     Ok(())
 }
 
-/// Validate a JSON value against a compiled `Validator`, collecting all errors.
-///
-/// Returns a single [`SchemaRegError::WireFormat`] that concatenates all
-/// validation error messages, or `Ok(())` when the value is valid.
+async fn writer_validator<C: SchemaRegistryClient>(
+    registry: &C,
+    writer: &crate::types::Schema,
+) -> Result<Validator> {
+    let mut refs = ReferenceSet::default();
+    collect_reference_closure(
+        registry,
+        &writer.references,
+        0,
+        &mut std::collections::HashSet::new(),
+        &mut refs,
+    )
+    .await?;
+    compile_schema_with_refs(&writer.schema, refs)
+        .map_err(|_| SchemaRegError::config("invalid registry JSON Schema or unresolved reference"))
+}
+
+// Avoid rendering input values or collecting an unbounded list of failures.
 fn validate(validator: &Validator, value: &Value) -> Result<()> {
-    let errors: Vec<String> = validator
-        .iter_errors(value)
-        .map(|e| e.to_string())
-        .collect();
-    if errors.is_empty() {
+    if validator.is_valid(value) {
         Ok(())
     } else {
-        Err(SchemaRegError::wire_format(format!(
-            "JSON Schema validation failed: {}",
-            errors.join("; ")
-        )))
+        Err(SchemaRegError::wire_format("JSON Schema validation failed"))
     }
 }
 
@@ -313,8 +300,8 @@ fn validate(validator: &Validator, value: &Value) -> Result<()> {
 /// Cached subject-resolution entry for the encoder.
 struct EncoderEntry {
     key: SchemaKey,
-    /// Compiled validator shared across encode calls — no re-compilation.
-    validator: Arc<Validator>,
+    /// Only needed if latest differs from the local contract.
+    writer: Option<Validator>,
 }
 
 /// Serialises [`serde_json::Value`] (or any `serde::Serialize` type) to
@@ -343,7 +330,8 @@ struct EncoderEntry {
 pub struct JsonSchemaEncoder<C> {
     registry: C,
     schema_str: String,
-    validator: Arc<Validator>,
+    validator: Validator,
+    has_dependencies: bool,
     record_name: Option<String>,
     strategy: SubjectNameStrategy,
     references: Vec<SchemaReference>,
@@ -408,7 +396,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     async fn resolve_subject(&self, subject: &str) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get_or_fetch(subject.to_string(), || async {
-                let key = resolve_schema_key(
+                let (key, latest) = resolve_subject_schema(
                     &self.registry,
                     self.resolution,
                     self.framing,
@@ -418,10 +406,19 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
                     &self.references,
                 )
                 .await?;
-                Ok(Arc::new(EncoderEntry {
-                    key,
-                    validator: Arc::clone(&self.validator),
-                }))
+                let writer = match latest {
+                    Some(schema)
+                        if self.validate_on_encode
+                            && (schema.schema.as_ref() != self.schema_str
+                                || !schema.references.is_empty()
+                                || !self.references.is_empty()
+                                || self.has_dependencies) =>
+                    {
+                        Some(writer_validator(&self.registry, &schema).await?)
+                    }
+                    _ => None,
+                };
+                Ok(Arc::new(EncoderEntry { key, writer }))
             })
             .await
     }
@@ -442,7 +439,10 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     /// Validate (when enabled) and serialise `value` for a resolved subject.
     fn serialise(&self, entry: &EncoderEntry, value: &Value) -> Result<Vec<u8>> {
         if self.validate_on_encode {
-            validate(&entry.validator, value)?;
+            validate(&self.validator, value)?;
+            if let Some(writer) = &entry.writer {
+                validate(writer, value)?;
+            }
         }
         serde_json::to_vec(value)
             .map_err(|e| SchemaRegError::wire_format(format!("JSON serialization failed: {e}")))
@@ -750,8 +750,8 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
 
     /// Enable or disable JSON Schema validation on encode (default: `true`).
     ///
-    /// Disabling validation improves throughput at the cost of allowing
-    /// invalid payloads to reach the registry and consumers.
+    /// Disabling validation skips per-record checks. The local schema must
+    /// still compile when the encoder is built.
     pub fn validate_on_encode(mut self, validate: bool) -> Self {
         self.validate_on_encode = validate;
         self
@@ -770,11 +770,10 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
         let schema_str = self
             .schema
             .ok_or_else(|| SchemaRegError::config("JsonSchemaEncoder: schema must be set"))?;
-        let validator = Arc::new(compile_schema_with_refs(
-            &schema_str,
-            reference_set_from_pairs(&self.dependencies)?,
-        )?);
+        let validator =
+            compile_schema_with_refs(&schema_str, reference_set_from_pairs(&self.dependencies)?)?;
         Ok(JsonSchemaEncoder {
+            has_dependencies: !self.dependencies.is_empty(),
             registry,
             schema_str,
             validator,
@@ -911,17 +910,9 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
                         registry_schema.schema_type
                     )));
                 }
-                let mut refs = ReferenceSet::default();
-                let mut visited = std::collections::HashSet::new();
-                collect_reference_closure(
-                    &self.registry,
-                    &registry_schema.references,
-                    0,
-                    &mut visited,
-                    &mut refs,
-                )
-                .await?;
-                compile_schema_with_refs(&registry_schema.schema, refs).map(Arc::new)
+                writer_validator(&self.registry, &registry_schema)
+                    .await
+                    .map(Arc::new)
             })
             .await
     }

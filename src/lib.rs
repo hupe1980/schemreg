@@ -1,4 +1,4 @@
-//! Async-native schema registry client for Kafka wire formats.
+//! Async Rust schema registry client for Kafka.
 //!
 //! `schemreg` speaks the binary framings that identify which schema a Kafka
 //! record was written with, and pairs them with pluggable, cached, async
@@ -8,8 +8,8 @@
 //!   Confluent Schema Registry, Karapace, Redpanda, and Apicurio's
 //!   compatibility API.
 //! - **Confluent wire format v1** — `0x01` + a 16-byte schema GUID, added in
-//!   Confluent Platform 8. A GUID is a fingerprint of the schema, so it names
-//!   the same schema in every registry; an ID does not.
+//!   Confluent Platform 8. The destination registry must support GUID lookup
+//!   and contain the matching schema.
 //! - **Schema ID in a Kafka header** — the same prefix carried in
 //!   `__key_schema_id` / `__value_schema_id` instead of in the payload.
 //! - **AWS Glue** — `0x03` + a compression byte + a 16-byte version UUID.
@@ -159,20 +159,8 @@
 #![warn(missing_docs, missing_debug_implementations)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-/// Compiles every non-`ignore` Rust block in `README.md` as a doctest.
-///
-/// A README that no longer compiles is the most common form of documentation
-/// rot, and the one readers trust most. `cfg(doctest)` means this costs nothing
-/// in a normal build.
-///
-/// The guides under `site/` are not included this way: they carry TOML front
-/// matter for the static-site generator, which rustdoc would render as prose.
-/// Their runnable snippets are mirrored from the doctested examples on the
-/// items they document, and their links are checked by `zola check` in CI.
-///
-/// Gated on `confluent` because the quick-start block names that client; CI
-/// runs the suite with `--all-features`, so the guard still fires.
-#[cfg(all(doctest, feature = "confluent"))]
+/// Compile the README examples with their documented features.
+#[cfg(all(doctest, feature = "confluent", feature = "avro"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
@@ -206,6 +194,10 @@ pub mod wire;
 
 #[cfg(any(feature = "confluent", feature = "apicurio"))]
 pub(crate) mod http;
+#[cfg(any(feature = "confluent", feature = "apicurio"))]
+mod token;
+#[cfg(any(feature = "confluent", feature = "apicurio"))]
+pub use token::{AccessToken, TokenProvider};
 
 #[cfg(feature = "avro")]
 pub mod avro;

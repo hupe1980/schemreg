@@ -1,6 +1,6 @@
 +++
 title = "Choosing a backend"
-description = "Confluent Schema Registry, Karapace, Redpanda, Apicurio Registry v3, and AWS Glue — what each one supports, what the native Apicurio client costs, and why Azure and Buf are out of scope."
+description = "Choose a Rust client for Confluent, Karapace, Redpanda, Apicurio or AWS Glue. Compare wire formats and Apicurio content IDs and global IDs."
 weight = 7
 +++
 
@@ -12,12 +12,16 @@ weight = 7
 | **Apicurio Registry v3** | Confluent framing; group + artifact addressing | ✅ Native v3 client |
 | **Apicurio (ccompat)** | Confluent framing and REST | ✅ Use `ConfluentSchemaRegistry` against the ccompat base path |
 | **AWS Glue Schema Registry** | `0x03` + compression + 16-byte UUID | ✅ Native SDK client |
-| **Azure Event Hubs SR** | Schema GUID out-of-band, own REST API | ⬜ Out of scope — see below |
-| **Buf Schema Registry** | none — build-time only | ⛔ No runtime framing exists |
 
-¹ Their REST APIs are Confluent-compatible; the CI suite runs against
-Confluent's own registry and mocked REST servers, not against Karapace or
-Redpanda themselves.
+¹ The local Docker suite tested Confluent Platform 8.4.0, Karapace 6.2.4,
+Redpanda 26.2.1 and Apicurio 3.3.7 on 2026-12-15. It covers Avro registration,
+exact lookup, ID and version reads, latest and missing subjects. Only Confluent
+returned a GUID in these runs. Run `just registry-matrix` to repeat the checks.
+
+Apicurio was tested with native content IDs, native global IDs and
+`/apis/ccompat/v7`. Registering the same Avro text under a second artifact reused the content ID and allocated a distinct global ID. These checks exercise registry operations. Test the actual
+serializer layout separately when interoperating with a different Kafka client.
+External JSON references and compatibility rules vary by deployment.
 
 Both REST clients share one TLS stack — rustls on aws-lc-rs, the OS trust
 store, `add_root_certificate` / `trust_only_root_certificates` /
@@ -118,30 +122,4 @@ convention:
 group-scoped subjects directly.
 
 This is lossless — `/` is percent-encoded *inside* each component, so an
-artifact ID legitimately containing a slash still round-trips. A third trait
-parameter was rejected because Confluent and Glue have no group concept, and
-every one of their callers would have to pass a meaningless argument.
-
----
-
-## Azure Event Hubs Schema Registry
-
-Out of scope. Azure carries its schema GUID out-of-band, in the AMQP
-`content-type` property (`avro/binary+{guid}`) or a record header — a shape
-`encode_schema_id_header` already models, so the framing side would be small.
-
-The client is not. Azure's registry is not Confluent-compatible at the REST
-layer: different routes, a different identity model (a schema *group* plus a
-content-type-encoded GUID), and Entra ID authentication via `azure_identity` —
-roughly 40 transitive crates none of the other backends need, and none
-exercisable in CI without an Azure subscription.
-
-If you need it, `SchemaRegistryClient` is the seam: implement it against Azure's
-REST API and every codec and cache here works unchanged.
-
-## Buf Schema Registry
-
-BSR governs `.proto` distribution at build time. There is no runtime binary
-framing to implement. Protobuf messages produced by BSR-managed types are framed
-with the *Confluent* format if they go through a Confluent-compatible registry,
-which this crate already handles.
+artifact ID legitimately containing a slash still round-trips.

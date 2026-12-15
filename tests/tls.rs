@@ -77,6 +77,7 @@ struct Handshake {
 
 /// A running test server: its URL, completed handshakes, and TCP accepts.
 struct Server {
+    requests: mpsc::UnboundedReceiver<Vec<u8>>,
     url: String,
     handshakes: mpsc::UnboundedReceiver<Handshake>,
     connections: Arc<AtomicUsize>,
@@ -87,6 +88,16 @@ async fn serve(
     pki: &Pki,
     versions: &[&'static SupportedProtocolVersion],
     require_client_cert: bool,
+) -> Server {
+    serve_response(pki, versions, require_client_cert,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]".into()).await
+}
+
+async fn serve_response(
+    pki: &Pki,
+    versions: &[&'static SupportedProtocolVersion],
+    require_client_cert: bool,
+    response: Arc<str>,
 ) -> Server {
     let builder = ServerConfig::builder_with_protocol_versions(versions);
     let builder = if require_client_cert {
@@ -111,6 +122,7 @@ async fn serve(
         listener.local_addr().unwrap().port()
     );
     let (tx, rx) = mpsc::unbounded_channel();
+    let (capture, requests) = mpsc::unbounded_channel();
     let connections = Arc::new(AtomicUsize::new(0));
     let accepted = Arc::clone(&connections);
     tokio::spawn(async move {
@@ -121,6 +133,8 @@ async fn serve(
             accepted.fetch_add(1, Ordering::SeqCst);
             let acceptor = acceptor.clone();
             let tx = tx.clone();
+            let capture = capture.clone();
+            let response = response.clone();
             tokio::spawn(async move {
                 // A refused handshake is the expected outcome of several tests.
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
@@ -139,17 +153,14 @@ async fn serve(
                         Ok(n) => seen.extend_from_slice(&buf[..n]),
                     }
                 }
-                let _ = tls
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                          content-length: 2\r\nconnection: close\r\n\r\n[]",
-                    )
-                    .await;
+                let _ = capture.send(seen);
+                let _ = tls.write_all(response.as_bytes()).await;
                 let _ = tls.shutdown().await;
             });
         }
     });
     Server {
+        requests,
         url,
         handshakes: rx,
         connections,
@@ -327,4 +338,86 @@ fn adding_and_replacing_the_roots_at_once_is_a_config_error() {
         .build()
         .unwrap_err();
     assert!(err.to_string().contains("choose one"), "{err}");
+}
+
+#[tokio::test]
+async fn dynamic_bearer_and_routing_reach_only_https() {
+    use schemreg::{AccessToken, TokenProvider};
+    let provider = || {
+        TokenProvider::new(|| async {
+            AccessToken::new("marker", std::time::Duration::from_secs(120))
+        })
+    };
+    assert!(
+        builder("http://127.0.0.1")
+            .build_with_token_provider(provider())
+            .is_err()
+    );
+    let pki = pki();
+    let mut server = serve(&pki, TLS13, false).await;
+    assert!(
+        builder(&server.url)
+            .bearer_token("other")
+            .build_with_token_provider(provider())
+            .is_err()
+    );
+    assert!(
+        builder(&server.url)
+            .build_with_token_provider(provider().identity_pool("bad\nvalue"))
+            .is_err()
+    );
+    let client = builder(&server.url)
+        .trust_only_root_certificates([ca(&pki)])
+        .build_with_token_provider(provider().logical_cluster("lsrc-1").identity_pool("pool-1"))
+        .unwrap();
+    client.health_check().await.unwrap();
+    let seen = String::from_utf8(server.requests.recv().await.unwrap())
+        .unwrap()
+        .to_lowercase();
+    assert!(seen.contains("authorization: bearer marker\r\n"));
+    assert!(seen.contains("target-sr-cluster: lsrc-1\r\n"));
+    assert!(seen.contains("confluent-identity-pool-id: pool-1\r\n"));
+}
+
+#[tokio::test]
+async fn provider_never_follows_redirects_or_retries_denials() {
+    use schemreg::{AccessToken, SchemaRegistryClient, TokenProvider};
+    let pki = pki();
+    let target = serve(&pki, TLS13, false).await;
+    for status in [
+        "307 Temporary Redirect",
+        "401 Unauthorized",
+        "403 Forbidden",
+    ] {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nLocation: {}/subjects\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            target.url
+        );
+        let source = serve_response(&pki, TLS13, false, response.into()).await;
+        let provider = || {
+            TokenProvider::new(|| async {
+                AccessToken::new("secret-marker", std::time::Duration::from_secs(120))
+            })
+        };
+        let client = ConfluentSchemaRegistry::builder()
+            .url(&source.url)
+            .trust_only_root_certificates([ca(&pki)])
+            .build_with_token_provider(provider())
+            .unwrap();
+        let err = client.get_latest_schema("orders").await.unwrap_err();
+        assert!(!format!("{err:?}").contains("secret-marker"));
+        assert_eq!(source.connections.load(Ordering::SeqCst), 1);
+        #[cfg(feature = "apicurio")]
+        {
+            let client = schemreg::ApicurioSchemaRegistry::builder()
+                .url(&source.url)
+                .trust_only_root_certificates([ca(&pki)])
+                .build_with_token_provider(provider())
+                .unwrap();
+            let err = client.get_latest_schema("orders").await.unwrap_err();
+            assert!(!format!("{err:?}").contains("secret-marker"));
+            assert_eq!(source.connections.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(target.connections.load(Ordering::SeqCst), 0);
+    }
 }

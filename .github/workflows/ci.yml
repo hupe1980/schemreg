@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  schedule:
+    - cron: '17 5 * * 2'
   push:
     branches: [main, master]
   pull_request:
@@ -11,7 +13,7 @@ env:
 
 # A new push supersedes an in-flight run for the same ref.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -166,13 +168,14 @@ jobs:
 
   audit:
     name: Security audit
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-audit
+          tool: just,cargo-audit@0.22.1
       - run: just audit
 
   msrv:
@@ -203,6 +206,47 @@ jobs:
         with:
           tool: just
       - run: just conformance
+      - run: just registry-matrix
+
+  api-review:
+    name: Stable API readiness
+    if: github.event_name == 'schedule' || startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-semver-checks@0.51.0
+      - run: just api-contract
+
+  fuzz:
+    name: Decoder fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-14
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-fuzz@0.13.2
+      - run: just fuzz-smoke
+      - if: github.event_name == 'schedule'
+        run: just fuzz-weekly
+      - if: github.event_name == 'schedule'
+        uses: actions/upload-artifact@v4
+        with:
+          name: decoder-coverage
+          path: fuzz/coverage/records/coverage.profdata
+          if-no-files-found: error
+          retention-days: 7
+      - run: git diff --exit-code -- fuzz/Cargo.lock
 
   # Single required status check for branch protection; the release workflow
   # waits for it too.
@@ -210,7 +254,7 @@ jobs:
     name: CI
     if: always()
     needs:
-      [fmt, clippy, public-api, test, test-cross, docs, examples, bench, site, parity, deny, audit, msrv, conformance]
+      [fmt, clippy, public-api, test, test-cross, docs, examples, bench, site, parity, deny, audit, msrv, conformance, fuzz, api-review]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any dependency job failed

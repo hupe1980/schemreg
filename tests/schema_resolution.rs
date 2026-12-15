@@ -755,3 +755,127 @@ mod latest_avro {
         assert_eq!(&framed[5..], &[2, 6]);
     }
 }
+
+#[cfg(feature = "json")]
+mod latest_json {
+    use super::*;
+    use schemreg::{JsonSchemaDecoder, JsonSchemaEncoder, SchemaRegError, WireRecord};
+    use serde_json::json;
+
+    const LOCAL: &str = r#"{"type":"object","required":["id"]}"#;
+    const WRITER: &str = r#"{"type":"object","required":["sku"]}"#;
+    const TARGET: EncodeTarget = EncodeTarget::Value;
+
+    struct Latest(Schema, AtomicU32);
+    impl SchemaRegistryClient for Latest {
+        async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(self.0.clone()))
+        }
+        async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
+            assert_eq!(Some(id), self.0.id);
+            Ok(Arc::new(self.0.clone()))
+        }
+        async fn get_schema_by_guid(&self, guid: SchemaGuid) -> Result<Arc<Schema>> {
+            assert_eq!(Some(guid), self.0.guid);
+            Ok(Arc::new(self.0.clone()))
+        }
+        async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
+            panic!("unexpected reference")
+        }
+        async fn register_schema(
+            &self,
+            _: &str,
+            _: &str,
+            _: SchemaType,
+            _: &[SchemaReference],
+        ) -> Result<SchemaId> {
+            panic!("latest must never register")
+        }
+    }
+
+    fn encoder(r: Arc<Latest>, framing: Framing, validate: bool) -> JsonSchemaEncoder<Arc<Latest>> {
+        JsonSchemaEncoder::builder()
+            .registry(r)
+            .schema(LOCAL)
+            .resolution(SchemaResolution::UseLatestVersion)
+            .framing(framing)
+            .validate_on_encode(validate)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn validation_matches_both_contracts() -> Result<()> {
+        for framing in [Framing::SchemaId, Framing::SchemaGuid] {
+            let r = Arc::new(Latest(
+                Schema::new(2u32, SchemaType::Json, WRITER).with_guid(GUID),
+                AtomicU32::new(0),
+            ));
+            let enc = encoder(r.clone(), framing, true);
+            enc.prepare("orders", TARGET).await?;
+            for invalid in [
+                json!({"id":"private-marker"}),
+                json!({"sku":"private-marker"}),
+            ] {
+                for err in [
+                    enc.encode(&invalid, "orders", TARGET).await.unwrap_err(),
+                    enc.encode_with_header(&invalid, "orders", TARGET)
+                        .await
+                        .unwrap_err(),
+                    enc.try_encode(&invalid, "orders", TARGET).unwrap_err(),
+                    enc.try_encode_with_header(&invalid, "orders", TARGET)
+                        .unwrap_err(),
+                    enc.encode_ser(&invalid, "orders", TARGET)
+                        .await
+                        .unwrap_err(),
+                    enc.encode_ser_with_header(&invalid, "orders", TARGET)
+                        .await
+                        .unwrap_err(),
+                    enc.try_encode_ser(&invalid, "orders", TARGET).unwrap_err(),
+                    enc.try_encode_ser_with_header(&invalid, "orders", TARGET)
+                        .unwrap_err(),
+                ] {
+                    assert!(err.is_wire_format_error() && !err.is_retryable());
+                    assert!(!err.to_string().contains("private-marker"));
+                }
+            }
+            let valid = json!({"id":1,"sku":"A"});
+            let dec = JsonSchemaDecoder::with_validation(r.clone());
+            assert_eq!(
+                dec.decode(enc.try_encode(&valid, "orders", TARGET)?)
+                    .await?,
+                valid
+            );
+            let h = enc.try_encode_with_header(&valid, "orders", TARGET)?;
+            assert_eq!(
+                dec.decode(WireRecord::new(h.payload).with_schema_id_header(h.header_value))
+                    .await?,
+                valid
+            );
+            assert_eq!(r.1.load(Ordering::SeqCst), 1);
+            enc.invalidate_subject("orders-value");
+            assert!(
+                enc.try_encode(&valid, "orders", TARGET)
+                    .unwrap_err()
+                    .is_not_cached()
+            );
+            encoder(r, framing, false)
+                .encode(&json!({}), "orders", TARGET)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_wrong_type_even_when_validation_disabled() {
+        let r = Arc::new(Latest(
+            Schema::new(2u32, SchemaType::Avro, LOCAL),
+            AtomicU32::new(0),
+        ));
+        let enc = encoder(r, Framing::SchemaId, false);
+        let err: SchemaRegError = enc.prepare("orders", TARGET).await.unwrap_err();
+        assert!(!err.is_retryable());
+        assert_eq!(enc.cached_subject_count(), 0);
+    }
+}

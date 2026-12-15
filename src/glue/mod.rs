@@ -328,12 +328,24 @@ pub fn encode_glue_wire_format(
             (GLUE_COMPRESSION_ZLIB_BYTE, &compressed)
         }
     };
+    Ok(frame_glue_payload(
+        schema_version_id,
+        compression_byte,
+        payload_bytes,
+    ))
+}
+
+fn frame_glue_payload(
+    schema_version_id: GlueSchemaVersionId,
+    compression_byte: u8,
+    payload_bytes: &[u8],
+) -> Bytes {
     let mut buf = BytesMut::with_capacity(GLUE_HEADER_SIZE + payload_bytes.len());
     buf.put_u8(GLUE_HEADER_VERSION_BYTE);
     buf.put_u8(compression_byte);
     buf.put_slice(schema_version_id.as_bytes());
     buf.put_slice(payload_bytes);
-    Ok(buf.freeze())
+    buf.freeze()
 }
 
 /// Decode an AWS Glue wire format message.
@@ -426,17 +438,22 @@ const MAX_DECOMPRESSED_SIZE: usize = 128 * 1024 * 1024;
 
 #[cfg(feature = "glue")]
 pub(crate) fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>> {
+    decompress_limited(data, MAX_DECOMPRESSED_SIZE)
+}
+
+#[cfg(feature = "glue")]
+fn decompress_limited(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     let decoder = ZlibDecoder::new(data);
-    let mut limited = decoder.take(MAX_DECOMPRESSED_SIZE as u64 + 1);
+    let mut limited = decoder.take(limit as u64 + 1);
     let mut decompressed = Vec::new();
     limited
         .read_to_end(&mut decompressed)
         .map_err(|e| SchemaRegError::wire_format(format!("ZLIB decompression failed: {e}")))?;
-    if decompressed.len() > MAX_DECOMPRESSED_SIZE {
+    if decompressed.len() > limit {
         return Err(SchemaRegError::wire_format(format!(
             "ZLIB decompressed size {} exceeds maximum {} bytes (possible decompression bomb)",
             decompressed.len(),
-            MAX_DECOMPRESSED_SIZE
+            limit
         )));
     }
     Ok(decompressed)
@@ -785,4 +802,36 @@ impl<C: GlueSchemaRegistryClient> AnySchemaCache for CachedGlueSchemaRegistry<C>
                 .map_err(|e| SchemaRegError::representative(e.failures))
         })
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn aws_stored_bodies_reassemble_byte_for_byte() {
+    for row in include_str!("../../tests/fixtures/glue.tsv").lines() {
+        let fields: Vec<_> = row.split('\t').collect();
+        let id = fields[1].parse().unwrap();
+        let compression = match fields[0] {
+            "NONE" => GLUE_COMPRESSION_NONE_BYTE,
+            "ZLIB" => GLUE_COMPRESSION_ZLIB_BYTE,
+            _ => panic!("unexpected fixture mode"),
+        };
+        let frame: Vec<_> = fields[3]
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        assert!(frame_glue_payload(id, compression, &frame[GLUE_HEADER_SIZE..]) == frame);
+    }
+}
+
+#[cfg(all(test, feature = "glue"))]
+#[test]
+fn glue_expansion_stops_at_boundary() -> Result<()> {
+    assert_eq!(MAX_DECOMPRESSED_SIZE, 128 * 1024 * 1024);
+    let compressed = compress_zlib(&[7; 1024])?;
+    assert_eq!(decompress_limited(&compressed, 1024)?.len(), 1024);
+    assert!(matches!(decompress_limited(&compressed, 1023), Err(e) if e.is_wire_format_error()));
+    Ok(())
 }

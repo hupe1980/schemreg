@@ -4,9 +4,8 @@ description = "Exactly which bytes go on a Kafka topic: Confluent v0 and v1 pref
 weight = 2
 +++
 
-`schemreg` implements every binary framing that names the schema a Kafka record
-was written with. None of them is Kafka's own format: they are prefixes on the
-record value (or key), or — since Confluent Platform 8 — a record header.
+Read the schema identifier from the key or value header first. If the
+matching header is absent, inspect the payload prefix.
 
 | Framing | Leading byte | Identifier |
 |---|---|---|
@@ -289,26 +288,13 @@ dependency at all.
 bytes rather than dropping them, so a topic carrying a mix of framed and
 unframed records stays readable.
 
-### The one ambiguity you cannot design away
+### Can I detect framing from raw bytes?
 
-A raw Avro payload that happens to begin with `0x00` or `0x01` is
-indistinguishable from a Confluent frame. This is inherent to the format, not to
-this crate: the Confluent framing has no length field or checksum. If a topic
-mixes framed and unframed records, distinguish them out-of-band (a header, a
-separate topic) rather than relying on detection.
+A raw payload can start with the same bytes as a valid frame. If a topic
+mixes raw and framed data, use an explicit header or separate topics.
 
-Header placement removes the ambiguity entirely, which is one of the reasons it
-exists: the presence of `__value_schema_id` is an unambiguous signal, and the
-payload is left untouched.
+## Decoder limits
 
----
-
-## Guarantees
-
-- **No panics.** The decoders are property-tested against arbitrary input; every
-  returned offset is a valid index into the buffer.
-- **Bounded work.** Protobuf index paths are capped at 512 segments before any
-  allocation sized from the input; ZLIB output is capped at 128 MiB *during*
-  decompression, not after.
-- **Zero-copy.** `Bytes`-returning decoders slice the input; nothing is copied
-  regardless of payload size.
+Protobuf index paths accept up to 512 segments. Glue ZLIB decoding
+allocates a new buffer and stops above 128 MiB of output. Borrowed
+Confluent prefix decoding returns a slice of the input.

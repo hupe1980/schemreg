@@ -19,9 +19,9 @@
 
 <title>{% block title %}{{ page_title }}{% endblock title %}</title>
 <meta name="description" content="{% block description %}{{ page_desc }}{% endblock description %}">
-<meta name="keywords" content="{{ config.extra.keywords }}">
+{% if (not page and not section) or (page and page.extra.legacy) %}<meta name="robots" content="noindex">{% endif %}
 <meta name="author" content="{{ config.extra.author }}">
-<link rel="canonical" href="{{ canonical | safe }}">
+{% if page or section %}<link rel="canonical" href="{{ canonical | safe }}">{% endif %}
 
 {#- Theme is applied before first paint to avoid a flash of the wrong palette. -#}
 <script>
@@ -75,7 +75,10 @@
   "description": {{ config.description | json_encode | safe }},
   "codeRepository": "{{ config.extra.repo }}",
   "programmingLanguage": "Rust",
-  "license": "https://spdx.org/licenses/MIT.html",
+  "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
+  "version": "{{ config.extra.crate_version }}",
+  "runtimePlatform": "Rust",
+  "identifier": "{{ config.extra.crates_io }}",
   "url": "{{ config.base_url | safe }}",
   "author": { "@type": "Person", "name": "{{ config.extra.author }}" }
 }

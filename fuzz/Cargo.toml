@@ -1,0 +1,25 @@
+[package]
+name = "schemreg-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+schemreg = { path = ".." }
+tokio = { version = "1", features = ["rt"], optional = true }
+
+[features]
+codecs = ["schemreg/avro", "schemreg/json", "schemreg/protobuf", "dep:tokio"]
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = true
+doc = false
+bench = false
