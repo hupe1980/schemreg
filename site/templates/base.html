@@ -71,6 +71,7 @@
 {
   "@context": "https://schema.org",
   "@type": "SoftwareSourceCode",
+  "@id": "{{ config.base_url | safe }}/#crate",
   "name": "{{ config.extra.crate_name }}",
   "description": {{ config.description | json_encode | safe }},
   "codeRepository": "{{ config.extra.repo }}",

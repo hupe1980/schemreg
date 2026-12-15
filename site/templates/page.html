@@ -11,6 +11,7 @@
   "description": {{ page.description | default(value=config.description) | json_encode | safe }},
   "url": "{{ page.permalink | safe }}",
   "inLanguage": "en",
+  "about": { "@id": "{{ config.base_url | safe }}/#crate" },
   "isPartOf": { "@type": "WebSite", "name": "{{ config.title }}", "url": "{{ config.base_url | safe }}" },
   "author": { "@type": "Person", "name": "{{ config.extra.author }}" }
 }

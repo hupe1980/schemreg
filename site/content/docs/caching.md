@@ -1,27 +1,21 @@
 +++
-title = "Caching"
-description = "How schemreg caches schemas: immutable-identifier caching, request coalescing, cancellation safety, invalidation races, and bounded memory on every message-driven path."
+title = "Schema caching and invalidation"
+description = "Which Kafka schema lookups are cached? Learn when schemreg fetches a writer, how to prepare a decoder by ID or GUID, and how to invalidate stale entries."
 weight = 6
 +++
 
-Every cache in the crate is the same type. The registry schema caches, the Glue
-version cache, the codecs' parsed-schema and compiled-validator caches, and the
-producers' subject maps all share one implementation, so the cancellation and
-invalidation-race guarantees are established once instead of re-derived — and
-mis-derived — per call site.
+## Which schema lookups are cached?
 
-## What is cached, and for how long
+`CachedSchemaRegistry` caches IDs and GUIDs without a TTL. Entries stay
+until eviction or invalidation. Subject lookups always reach the registry
+and populate the indexes for the identifiers in the response.
 
-| Operation | Cached | Why |
-|---|---|---|
-| `get_schema_by_id` | **Forever** | A registry never reassigns an ID |
-| `get_schema_by_guid` | **Forever** | A GUID is a fingerprint of the schema itself |
-| `get_latest_schema` | **Never** | A newer version can be registered at any moment |
-| `get_schema_by_version` | **Never**, but populates the identifier caches | Same reason; the schema it returns is still worth indexing |
-
-There is no TTL, because there is nothing for one to protect against. An
-identifier-addressed lookup is immutable by construction; a subject-addressed
-one always reaches the backend.
+| Operation | Lookup |
+|---|---|
+| `get_schema_by_id` | ID cache |
+| `get_schema_by_guid` | GUID cache |
+| `get_latest_schema` | Registry |
+| `get_schema_by_version` | Registry |
 
 ```rust,ignore
 use schemreg::CachedSchemaRegistry;
@@ -29,20 +23,18 @@ use schemreg::CachedSchemaRegistry;
 let cached = CachedSchemaRegistry::with_max_entries(registry, 512);
 ```
 
-## One round-trip fills both indexes
+## Does an ID lookup also cache the GUID?
 
-A schema reachable by both an ID and a GUID is one schema. Fetching it by either
-identifier indexes it under the other, so a later record framed the other way is
-served locally:
+Yes, if the registry returns both identifiers. The two indexes share one
+`Arc<Schema>`. A Confluent GUID lookup can return a schema without a numeric
+ID, so a later ID lookup may still need a request.
 
-```rust,ignore
-let by_id   = cached.get_schema_by_id(SchemaId::new(4)).await?;   // one HTTP request
-let by_guid = cached.get_schema_by_guid(guid).await?;             // no request
-assert!(Arc::ptr_eq(&by_id, &by_guid));
-```
+## How do I recover from a cold decoder?
 
-The two maps hold the same `Arc<Schema>`, so the duplicate entry costs one
-pointer.
+Avro and validating JSON decoders keep their own parsed schemas. When
+`err.missing_schema_key()` returns a key, call `decoder.prepare(key).await`
+on the same decoder before retrying. Warming the registry alone does not
+prepare a codec. See [deferred lookups](@/docs/kafka-integration.md#how-do-i-defer-a-schema-lookup).
 
 ## Guarantees
 
@@ -55,9 +47,7 @@ pointer.
 | Invalidation race | A fetch completing after an `invalidate()` for **that key** is discarded, not resurrected — and invalidating one key never discards another key's in-flight result |
 | Deletion | `delete_subject` / `delete_version` drop what was cached under that subject, but only on success |
 
-Eviction is FIFO, not LRU: tracking recency means a write lock on every *read*,
-which is the wrong trade for a cache whose working set normally sits far below
-the bound and where a miss costs one idempotent round-trip.
+Reads do not change eviction order.
 
 ## Pre-warming
 
@@ -71,9 +61,7 @@ if let Err(e) = cached.warm_cache([1u32, 2, 3]).await {
 }
 ```
 
-Every ID is attempted regardless of individual failures, and the ones that
-loaded stay cached — a partial warm is usually fine, and the caller is the only
-one who can decide.
+Warming attempts every ID. Inspect the failures and retry only transient errors.
 
 ## Invalidation
 
@@ -84,24 +72,14 @@ cached.invalidate_subject("orders-value");   // everything carrying that subject
 cached.clear_cache();                        // everything
 ```
 
-`invalidate_subject` is one O(n) scan. Schemas fetched by bare identifier carry
-no subject, so only entries populated through `get_latest_schema` or
-`get_schema_by_version` can match — which is correct for a soft delete and
-unavoidable for a permanent one, since nothing local records which IDs belonged
-to the subject.
+`invalidate_subject` scans for entries carrying that subject. For entries
+fetched by bare ID or GUID without a subject, invalidate the identifier directly.
 
 ## Memory
 
-No cache in the crate is unbounded, and none sits on a message-driven path
-without a bound. That is a deliberate property rather than a default: a consumer
-reading a compacted topic can encounter an unbounded number of distinct schema
-IDs, and an unbounded map there is a slow memory leak that only shows up in
-production.
-
-Cloning a cached schema is O(1) regardless of its size — `Schema` holds
-`Arc<str>` for the schema text and the subject, and clients return
-`Arc<Schema>`. A 64 KiB schema costs the same cache hit as a 64-byte one; see
-[Performance](@/docs/performance.md).
+A cache hit clones an `Arc<Schema>` in constant time. The entry limit
+bounds the number of schemas, so account for schema size when
+[sizing the caches](@/docs/performance.md).
 
 ## Observability
 
@@ -111,6 +89,4 @@ cached.guid_cache_len();   // schemas cached by GUID
 cached.cache_is_empty();
 ```
 
-`cache_len` deliberately does not count GUID-keyed entries: a schema reachable
-by both identifiers is one schema, and counting it twice would make the number
-useless as an occupancy signal.
+Check both lengths to monitor occupancy. `cache_is_empty()` checks both indexes.

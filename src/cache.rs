@@ -2,7 +2,7 @@
 //!
 //! Schema IDs are immutable in a Confluent-compatible registry — once assigned,
 //! a schema ID always maps to the same schema definition. [`CachedSchemaRegistry`]
-//! exploits this by caching `get_schema_by_id` responses indefinitely.
+//! caches ID lookups without a TTL, subject to eviction and invalidation.
 //!
 //! `get_latest_schema` and `get_schema_by_version` always forward to the inner
 //! client (since newer versions may be registered at any time) but populate the
@@ -273,8 +273,7 @@ impl<C: SchemaRegistryClient> CachedSchemaRegistry<C> {
 
     /// Retrieve a schema by its registry-independent GUID (wire format v1).
     ///
-    /// Cached forever, for the same reason IDs are: a GUID is a fingerprint of
-    /// the schema, so it can never come to mean something else.
+    /// GUID entries have no TTL and can be evicted or invalidated.
     ///
     /// If the response also carries a numeric ID, the ID cache is populated too,
     /// so a later v0-framed record naming the same schema is served locally.

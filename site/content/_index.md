@@ -66,7 +66,7 @@ __value_schema_id: 01 8f 14 e4 …
 
 features = [
   { title = "Borrowed payloads", body = "Inspect a Confluent prefix without copying the record body." },
-  { title = "Synchronous callbacks", body = "Prepare a subject asynchronously, then encode from the cache without network I/O." },
+  { title = "Cache-only callbacks", body = "Encode and decode without network I/O. A cold cache tells you which subject, schema ID or GUID to prepare." },
   { title = "Header-first decoding", body = "Pass the record headers and payload together. The last matching key or value header takes precedence." },
   { title = "Renewable credentials", body = "Both REST clients can share one token refresh across concurrent requests. Provider mode requires HTTPS." },
   { title = "Bounded caches", body = "Concurrent misses for one key share a fetch. Cancellation wakes waiting callers." },

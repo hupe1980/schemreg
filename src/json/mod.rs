@@ -17,7 +17,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.9", features = ["json"] }
+//! schemreg = { version = "0.10", features = ["json"] }
 //! ```
 //!
 //! # Layered model
@@ -433,7 +433,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     fn cached_entry(&self, subject: String) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get(&subject)
-            .ok_or_else(|| SchemaRegError::subject_not_prepared(&subject))
+            .ok_or_else(|| SchemaRegError::subject_not_prepared(subject))
     }
 
     /// Validate (when enabled) and serialise `value` for a resolved subject.
@@ -454,7 +454,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     /// Call it at startup: a [`LookupOnly`](SchemaResolution::LookupOnly)
     /// producer whose schema is not registered fails here rather than on its
     /// first record, and the synchronous [`try_encode`](Self::try_encode) works
-    /// from then on.
+    /// while the entry stays cached.
     ///
     /// # Errors
     ///

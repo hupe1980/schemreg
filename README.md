@@ -38,9 +38,9 @@ From a checkout, run this offline example. It uses a pre-registered Avro order i
 cargo run --locked --features avro --example first_record
 ```
 
-Expect schema ID 42, two successful round trips and zero registrations. The example
-writes a payload prefix, moves the identifier into a Kafka header, then recovers
-from a cold cache outside the synchronous serializer. No broker or credentials needed.
+The example uses schema ID 42 for both prefix and header framing. It recovers
+from cold encoder and decoder caches without registering a schema. No broker
+or credentials needed.
 
 **Choose permissions first.** The default producer can register schemas.
 Use `SchemaResolution::LookupOnly` when another team owns registration.
@@ -193,6 +193,10 @@ frame with the cache-only `try_` methods — no registry round-trip per record:
 encoder.prepare("orders", EncodeTarget::Value).await?;             // startup
 let framed = encoder.try_encode_ser(&"ready", "orders", EncodeTarget::Value)?; // in the hook
 ```
+
+On a cold decode, get the ID or GUID with `err.missing_schema_key()`. Call
+`decoder.prepare(key).await` outside the hook. Retry the original record
+after success. For a cold encoder, `err.missing_subject()` names the subject.
 
 → [Kafka integration — producing, consuming, header framing, error mapping](https://hupe1980.github.io/schemreg/docs/kafka-integration/)
 

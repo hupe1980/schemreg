@@ -12,9 +12,9 @@ From a checkout, run this offline example. It uses a pre-registered Avro order i
 cargo run --locked --features avro --example first_record
 ```
 
-Expect schema ID 42, two successful round trips and zero registrations. The example
-writes a payload prefix, moves the identifier into a Kafka header, then recovers
-from a cold cache outside the synchronous serializer. No broker or credentials needed.
+The example uses schema ID 42 for both prefix and header framing. It recovers
+from cold encoder and decoder caches without registering a schema. No broker
+or credentials needed.
 
 **Choose permissions first.** The default producer can register schemas.
 Use `SchemaResolution::LookupOnly` when another team owns registration.
@@ -166,7 +166,8 @@ cargo run --example custom_backend
 |---|---|
 | Kafka value is null | Handle the tombstone before decoding. Empty bytes are a distinct, present value. |
 | Schema header present | Pass the matching key or value target and all headers to `WireRecord::from_headers`. A malformed matching header fails. |
-| `is_not_cached()` | Prepare asynchronously outside the callback and retry once after success. |
+| `missing_schema_key()` returns a key | Call `decoder.prepare(key).await` outside the callback and retry the same record once. |
+| `missing_subject()` returns a subject | Prepare the encoder with the original topic and target. |
 | `is_not_found()` | Check the registry, subject and registered version. Avoid silently creating a new version. |
 | `is_not_supported()` | Check the requested identity, layout and backend capabilities. |
 | `is_wire_format_error()` | Inspect the framing choice and writer schema. Quarantine invalid input. |

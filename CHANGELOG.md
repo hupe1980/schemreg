@@ -8,6 +8,14 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ---
 
+## [0.10.0] — 2026-12-15
+
+### Breaking
+
+- `SchemaRegError::NotCached` now carries `CacheMiss` instead of `String`.
+  Use `missing_schema_key()` for a decoder ID or GUID and `missing_subject()`
+  for an encoder subject. `is_not_cached()` and the displayed message are unchanged.
+
 ## [0.9.0] — 2026-12-15
 
 ### Breaking
@@ -610,6 +618,7 @@ coalescing per-task cost *falls* from 8.06 µs at 1 task to 0.33 µs at 256.
 - Initial release: Confluent and AWS Glue wire formats, trait-based client
   abstraction, in-memory caching with in-flight coalescing, Avro codec.
 
+[0.10.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.10.0
 [0.9.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.9.0
 [0.8.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.8.0
 [0.7.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.7.0

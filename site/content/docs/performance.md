@@ -1,13 +1,18 @@
 +++
-title = "Performance"
-description = "Measured numbers for wire-format decoding, cache hits, Protobuf index handling, and request coalescing — plus how to size the caches."
+title = "Kafka codec performance and cache sizing"
+description = "Avoid registry calls during Kafka serialization, size schema caches and measure Rust codec performance with reproducible benchmarks."
 weight = 10
 +++
 
 ## How do I avoid registry calls on the hot path?
 
 Call `prepare` at startup. Use a synchronous `try_` method in the Kafka
-callback. On `is_not_cached()`, prepare asynchronously before retrying.
+callback. If `err.missing_schema_key()` returns `Some(key)`, send that ID
+or GUID to a bounded worker queue. Call `decoder.prepare(key).await` on
+the same decoder and retry the original record once after success.
+For an encoder, `err.missing_subject()` identifies the resolved subject.
+Prepare with the original topic and target.
+
 A warm cache removes network I/O. Serialization, validation and allocation
 still cost CPU.
 
