@@ -479,7 +479,25 @@ pub trait GlueSchemaRegistryClient: Send + Sync {
         id: GlueSchemaVersionId,
     ) -> impl Future<Output = Result<Arc<GlueSchema>>> + Send + '_;
 
-    /// Register a schema version (idempotent).
+    /// Look up a matching definition without writing. Returns `None` only on a confirmed miss.
+    ///
+    /// AWS Glue uses `GetSchemaByDefinition` and polls `GetSchemaVersion` for pending
+    /// versions. A format mismatch, an unusable version or a failed read returns
+    /// an error. Clients without lookup support return [`SchemaRegError::NotSupported`].
+    fn lookup_schema<'a>(
+        &'a self,
+        _schema_name: &'a str,
+        _schema: &'a str,
+        _data_format: GlueDataFormat,
+    ) -> impl Future<Output = Result<Option<GlueSchemaVersionId>>> + Send + 'a {
+        async {
+            Err(SchemaRegError::not_supported(
+                "lookup_schema is not supported by this Glue registry implementation",
+            ))
+        }
+    }
+
+    /// Register a version. Use `lookup_schema` for read-only access.
     fn register_schema<'a>(
         &'a self,
         schema_name: &'a str,
@@ -508,6 +526,15 @@ impl<T: GlueSchemaRegistryClient + ?Sized> GlueSchemaRegistryClient for &T {
     ) -> impl Future<Output = Result<Arc<GlueSchema>>> + Send + '_ {
         T::get_schema_by_version_id(self, id)
     }
+    fn lookup_schema<'a>(
+        &'a self,
+        schema_name: &'a str,
+        schema: &'a str,
+        data_format: GlueDataFormat,
+    ) -> impl Future<Output = Result<Option<GlueSchemaVersionId>>> + Send + 'a {
+        T::lookup_schema(self, schema_name, schema, data_format)
+    }
+
     fn register_schema<'a>(
         &'a self,
         schema_name: &'a str,
@@ -528,6 +555,15 @@ impl<T: GlueSchemaRegistryClient + ?Sized> GlueSchemaRegistryClient for std::syn
     ) -> impl Future<Output = Result<Arc<GlueSchema>>> + Send + '_ {
         T::get_schema_by_version_id(self, id)
     }
+    fn lookup_schema<'a>(
+        &'a self,
+        schema_name: &'a str,
+        schema: &'a str,
+        data_format: GlueDataFormat,
+    ) -> impl Future<Output = Result<Option<GlueSchemaVersionId>>> + Send + 'a {
+        T::lookup_schema(self, schema_name, schema, data_format)
+    }
+
     fn register_schema<'a>(
         &'a self,
         schema_name: &'a str,
@@ -568,7 +604,15 @@ pub trait DynGlueSchemaRegistryClient: Send + Sync {
         id: GlueSchemaVersionId,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Arc<GlueSchema>>> + Send + 'a>>;
 
-    /// Register a schema version (idempotent).
+    /// Look up a matching definition without writing. Returns `None` only on a confirmed miss.
+    fn lookup_schema<'a>(
+        &'a self,
+        schema_name: &'a str,
+        schema: &'a str,
+        data_format: GlueDataFormat,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<GlueSchemaVersionId>>> + Send + 'a>>;
+
+    /// Register a version. Use `lookup_schema` for read-only access.
     fn register_schema<'a>(
         &'a self,
         schema_name: &'a str,
@@ -591,6 +635,21 @@ impl<T: GlueSchemaRegistryClient> DynGlueSchemaRegistryClient for T {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Arc<GlueSchema>>> + Send + 'a>> {
         Box::pin(GlueSchemaRegistryClient::get_schema_by_version_id(self, id))
     }
+    fn lookup_schema<'a>(
+        &'a self,
+        schema_name: &'a str,
+        schema: &'a str,
+        data_format: GlueDataFormat,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<GlueSchemaVersionId>>> + Send + 'a>>
+    {
+        Box::pin(GlueSchemaRegistryClient::lookup_schema(
+            self,
+            schema_name,
+            schema,
+            data_format,
+        ))
+    }
+
     fn register_schema<'a>(
         &'a self,
         schema_name: &'a str,
@@ -728,6 +787,18 @@ impl<C: GlueSchemaRegistryClient> CachedGlueSchemaRegistry<C> {
             .await
     }
 
+    /// Forward a read-only definition lookup without caching mutable name mappings.
+    pub async fn lookup_schema(
+        &self,
+        schema_name: &str,
+        schema: &str,
+        data_format: GlueDataFormat,
+    ) -> Result<Option<GlueSchemaVersionId>> {
+        self.inner
+            .lookup_schema(schema_name, schema, data_format)
+            .await
+    }
+
     /// Register a schema version under the given schema name.
     pub async fn register_schema(
         &self,
@@ -753,6 +824,15 @@ impl<C> fmt::Debug for CachedGlueSchemaRegistry<C> {
 impl<C: GlueSchemaRegistryClient> GlueSchemaRegistryClient for CachedGlueSchemaRegistry<C> {
     async fn get_schema_by_version_id(&self, id: GlueSchemaVersionId) -> Result<Arc<GlueSchema>> {
         self.get_schema_by_version_id(id).await
+    }
+
+    async fn lookup_schema(
+        &self,
+        schema_name: &str,
+        schema: &str,
+        data_format: GlueDataFormat,
+    ) -> Result<Option<GlueSchemaVersionId>> {
+        self.lookup_schema(schema_name, schema, data_format).await
     }
 
     async fn register_schema(

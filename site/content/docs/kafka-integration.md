@@ -127,7 +127,8 @@ Classify with the predicates, not by message text:
 | Registry unreachable, HTTP 5xx, 429 | `is_retryable()` | yes — schemreg already retried with back-off; one more attempt at a higher level is reasonable |
 | TLS handshake refused | `is_tls_error()` | no — fix the trust configuration |
 | Subject or schema not found | `is_not_found()` | no |
-| Auth rejected | `is_auth_error()` | no |
+| Exchange timeout or transient identity service failure | `is_retryable()` and `is_auth_error()` | yes, within the overall budget |
+| Auth rejected | `is_auth_error()` after ruling out retryable failures | no |
 | Incompatible or invalid schema | `is_incompatible()`, `is_invalid_schema()` | no |
 | Malformed framing | `WireFormat` | no — skip the record; it will not decode next time either |
 

@@ -1,6 +1,6 @@
 +++
-title = "Choosing a backend"
-description = "Choose a Rust client for Confluent, Karapace, Redpanda, Apicurio or AWS Glue. Compare wire formats and Apicurio content IDs and global IDs."
+title = "Kafka schema registries for Rust"
+description = "Compare Confluent, Apicurio, Karapace, Redpanda and AWS Glue. Find the Rust client, wire format and read-only lookup method for each registry."
 weight = 7
 +++
 
@@ -123,3 +123,31 @@ group-scoped subjects directly.
 
 This is lossless — `/` is percent-encoded *inside* each component, so an
 artifact ID legitimately containing a slash still round-trips.
+
+## AWS Glue read-only lookup
+
+Call `lookup_schema` to get an existing version UUID without writing.
+Enable `glue` for the SDK client. Reuse the UUID for [Glue framing](@/docs/wire-formats.md).
+
+```rust
+use schemreg::{GlueDataFormat, GlueSchemaRegistryClient};
+
+let version = registry.lookup_schema("orders", definition, GlueDataFormat::Avro).await?;
+let id = version.ok_or_else(|| std::io::Error::other("deploy the orders schema first"))?;
+```
+
+| Lookup result | Meaning |
+|---|---|
+| `Ok(Some(id))` | Matching format and available version |
+| `Ok(None)` | Glue returned `EntityNotFoundException` on the definition read |
+| `Err(error)` | Read failed, format mismatched or version unusable |
+
+Grant `glue:GetSchemaByDefinition` and `glue:GetSchemaVersion` for pending
+versions. The cache stores reads by UUID. Definition lookups go to Glue.
+
+`register_schema` can add versions after a confirmed miss, even with
+`auto_register(false)`. The flag controls creation of missing schemas.
+
+See the [AWS lookup](https://docs.aws.amazon.com/glue/latest/webapi/API_GetSchemaByDefinition.html)
+and [registration](https://docs.aws.amazon.com/glue/latest/webapi/API_RegisterSchemaVersion.html)
+contracts reviewed on 2026-12-16.

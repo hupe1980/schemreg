@@ -1,6 +1,6 @@
 +++
 title = "schemreg"
-description = "Use schemreg to encode and decode Kafka records in Rust with Avro, JSON Schema or Protobuf. Connect to Confluent Schema Registry, Apicurio or AWS Glue."
+description = "Rust schema registry client for Kafka. Encode Avro, JSON Schema and Protobuf with Confluent or Apicurio. Look up AWS Glue schemas and frame records."
 template = "index.html"
 [extra]
 msrv = "1.94.1"
@@ -68,14 +68,14 @@ features = [
   { title = "Borrowed payloads", body = "Inspect a Confluent prefix without copying the record body." },
   { title = "Cache-only callbacks", body = "Encode and decode without network I/O. A cold cache tells you which subject, schema ID or GUID to prepare." },
   { title = "Header-first decoding", body = "Pass the record headers and payload together. The last matching key or value header takes precedence." },
-  { title = "Renewable credentials", body = "Both REST clients can share one token refresh across concurrent requests. Provider mode requires HTTPS." },
+  { title = "Renewable credentials", body = "Concurrent requests share one token refresh. If renewal fails, the client can reuse a valid token until it expires." },
   { title = "Bounded caches", body = "Concurrent misses for one key share a fetch. Cancellation wakes waiting callers." },
   { title = "Protobuf message indexes", body = "Derive the message path from a compiled descriptor and check it on decode." },
 ]
 
 producer_points = [
   "`AutoRegister` is the default and can create schema versions.",
-  "`LookupOnly` finds an existing registration or returns an error.",
+  "Call `prepare` at startup to catch missing registrations before sending.",
   "`UseLatestVersion` selects the writer when the cache fills. Validated JSON must satisfy both schemas.",
 ]
 
@@ -103,6 +103,6 @@ backends = [
   { name = "Redpanda Schema Registry", framing = "0x00", status = "Confluent client", state = "via" },
   { name = "Apicurio Registry v3", framing = "0x00", status = "Native v3 client", state = "yes" },
   { name = "Apicurio (ccompat)", framing = "0x00", status = "Confluent client", state = "via" },
-  { name = "AWS Glue Schema Registry", framing = "0x03", status = "Native SDK client", state = "yes" },
+  { name = "AWS Glue Schema Registry", framing = "0x03", status = "SDK lookup and registration", state = "yes" },
 ]
 +++

@@ -180,7 +180,7 @@ fuzz-replay input:
 fuzz-minimize input:
     bash fuzz/run.sh minimize {{quote(input)}}
 
-# Compare the declared API with the immutable v0.9.0 commit and build consumers.
+# Compare the declared API with the immutable v0.10.0 commit and build consumers.
 api-contract:
     python3 conformance/downstream/check.py
 

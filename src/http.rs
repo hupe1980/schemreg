@@ -374,7 +374,7 @@ impl HttpClient {
                         attempt,
                         delay_ms = delay.as_millis() as u64,
                         url,
-                        "transient network error — retrying"
+                        "transient request failure — retrying"
                     );
                     sleep(delay).await;
                     attempt += 1;

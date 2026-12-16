@@ -131,8 +131,10 @@ use schemreg::{AwsGlueSchemaRegistry, CachedGlueSchemaRegistry, GlueSchemaRegist
 let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
 let registry = CachedGlueSchemaRegistry::new(AwsGlueSchemaRegistry::from_config(&config));
 
-registry.inner().health_check().await?;   // preflight: creds, network, IAM
+registry.health_check().await?; // Requires glue:GetRegistry
 ```
+
+For read-only producers, [look up the Glue version UUID](@/docs/backends.md#aws-glue-read-only-lookup) by name and definition.
 
 ## Configuration from the environment
 
@@ -171,5 +173,5 @@ cargo run --example custom_backend
 | `is_not_found()` | Check the registry, subject and registered version. Avoid silently creating a new version. |
 | `is_not_supported()` | Check the requested identity, layout and backend capabilities. |
 | `is_wire_format_error()` | Inspect the framing choice and writer schema. Quarantine invalid input. |
-| `is_auth_error()` or `is_tls_error()` | Check credentials, endpoint and trust configuration. |
 | `is_retryable()` | Budget attempts across the application and client. |
+| `is_auth_error()` or `is_tls_error()` | After ruling out retryable failures, check credentials, endpoint and trust configuration. |

@@ -8,6 +8,35 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ---
 
+## [0.11.0] — 2026-12-16
+
+### Breaking
+
+- Token callbacks and `AccessToken::new` now return `Result<AccessToken, TokenError>`.
+  Replace `SchemaRegError::TokenUnavailable` and `TokenTimeout` matches with
+  `SchemaRegError::Token(error)`. Use `error.is_timeout()` for either deadline.
+  Return `TokenError::permanent()`, `transient()` or `timeout()` and optionally
+  attach a private error with `with_cause`. Check `is_retryable()` before
+  `is_auth_error()`. Remove duplicate fallback caches and timeout margins.
+  Set `RetryPolicy::none()` if the caller owns retries.
+- Direct implementors of `DynGlueSchemaRegistryClient` must add `lookup_schema`.
+  Implementing `GlueSchemaRegistryClient` supplies the dynamic adapter automatically.
+
+### Added
+
+- Glue lookup by name, definition and format returns an optional version ID
+  without writes. Use this for read-only access. Disabling automatic schema
+  creation still permits registering versions.
+
+### Fixed
+
+- A failed renewal preserves the original lease until expiry. Concurrent calls
+  share the attempt and a cooldown of up to one second. A failed refresh
+  releases the expired credential without evicting a newer replacement.
+- Glue registration stops on read errors and unusable versions. Only a
+  confirmed missing entity permits a write. Only a concurrent creation
+  conflict triggers another version registration attempt.
+
 ## [0.10.0] — 2026-12-15
 
 ### Breaking
@@ -618,6 +647,7 @@ coalescing per-task cost *falls* from 8.06 µs at 1 task to 0.33 µs at 256.
 - Initial release: Confluent and AWS Glue wire formats, trait-based client
   abstraction, in-memory caching with in-flight coalescing, Avro codec.
 
+[0.11.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.11.0
 [0.10.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.10.0
 [0.9.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.9.0
 [0.8.0]: https://github.com/hupe1980/schemreg/releases/tag/v0.8.0

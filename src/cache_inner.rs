@@ -280,8 +280,24 @@ where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<V>>>,
     {
+        self.get_or_refresh(key, |_| true, |_| fetch()).await
+    }
+
+    /// Keep a stale entry available to the refresh leader, including across
+    /// cancellation. A successful result replaces the observed entry. An
+    /// error discards it. A concurrent replacement wins in either case.
+    pub(crate) async fn get_or_refresh<F, Fut>(
+        &self,
+        key: K,
+        fresh: impl Fn(&V) -> bool,
+        fetch: F,
+    ) -> Result<Arc<V>>
+    where
+        F: FnOnce(Option<Arc<V>>) -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<V>>>,
+    {
         // Fast path: a read lock and a refcount bump.
-        if let Some(v) = self.store.read().entries.get(&key) {
+        if let Some(v) = self.store.read().entries.get(&key).filter(|v| fresh(v)) {
             return Ok(Arc::clone(v));
         }
 
@@ -292,7 +308,7 @@ where
         // from this method non-`Send`.
         enum Role<V> {
             Waiter(oneshot::Receiver<Result<Arc<V>>>),
-            Leader(u64),
+            Leader(u64, Option<Arc<V>>),
         }
 
         let role = {
@@ -300,7 +316,8 @@ where
 
             // Re-check: another task may have inserted between the read above
             // and this lock.
-            if let Some(v) = self.store.read().entries.get(&key) {
+            let previous = self.store.read().entries.get(&key).cloned();
+            if let Some(v) = previous.as_ref().filter(|v| fresh(v)) {
                 return Ok(Arc::clone(v));
             }
 
@@ -319,17 +336,17 @@ where
                             waiters: Vec::new(),
                         },
                     );
-                    Role::Leader(token)
+                    Role::Leader(token, previous)
                 }
             }
         };
 
-        let leader_token = match role {
+        let (leader_token, previous) = match role {
             // The leader, or a cancellation, wakes us.
             Role::Waiter(rx) => {
                 return rx.await.map_err(|_| (self.make_cancelled_error)(&key))?;
             }
-            Role::Leader(token) => token,
+            Role::Leader(token, previous) => (token, previous),
         };
 
         // Leader path. The guard fires if this future is dropped before the
@@ -341,7 +358,7 @@ where
             completed: false,
         };
 
-        let result = fetch().await;
+        let result = fetch(previous.clone()).await;
 
         // Claim the in-flight slot. Failing to claim it means `invalidate` or
         // `clear` removed it while the fetch was running: the result is still
@@ -357,39 +374,24 @@ where
         };
         guard.completed = true;
 
-        let outcome = match result {
-            Ok(value) => {
-                let stored = match waiters {
-                    Some(_) => {
-                        let mut store = self.store.write();
-                        debug!(?key, "cache miss — fetched from backend");
-                        // Another writer may have won the race; prefer the
-                        // stored value so all callers share one allocation.
-                        match store.entries.get(&key) {
-                            Some(existing) => Arc::clone(existing),
-                            None => {
-                                insert_locked(
-                                    &mut store,
-                                    self.max_entries,
-                                    key.clone(),
-                                    Arc::clone(&value),
-                                );
-                                value
-                            }
-                        }
-                    }
-                    None => {
-                        debug!(
-                            ?key,
-                            "fetch completed after an invalidation; skipping cache insert"
-                        );
-                        value
-                    }
-                };
-                Ok(stored)
+        let mut outcome = result;
+        if waiters.is_some() && (outcome.is_ok() || previous.is_some()) {
+            let mut store = self.store.write();
+            // An independent writer can publish while the leader awaits.
+            // Never replace or evict a value the leader did not observe.
+            if let Some(current) = store.entries.get(&key)
+                && previous
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, current))
+            {
+                outcome = Ok(Arc::clone(current));
+            } else if let Ok(value) = &outcome {
+                debug!(?key, "cache miss — fetched from backend");
+                insert_locked(&mut store, self.max_entries, key.clone(), Arc::clone(value));
+            } else if store.entries.remove(&key).is_some() {
+                store.order.retain(|cached| cached != &key);
             }
-            Err(e) => Err(e),
-        };
+        }
 
         drop(in_flight);
         if let Some(waiters) = waiters {
@@ -487,6 +489,27 @@ mod tests {
 
     fn cache(max: usize) -> InMemoryCache<u32, u32> {
         InMemoryCache::new(Some(max), cancelled)
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_overwrite_a_concurrent_insert() {
+        let c = cache(1);
+        c.insert_if_current(1, Arc::new(10), c.generation());
+        let newer = Arc::new(30);
+        let value = c
+            .get_or_refresh(
+                1,
+                |_| false,
+                |previous| {
+                    assert_eq!(previous.as_deref(), Some(&10));
+                    c.insert_if_current(1, Arc::clone(&newer), c.generation());
+                    async { Ok(Arc::new(20)) }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&value, &newer));
+        assert!(Arc::ptr_eq(&c.get(&1).unwrap(), &newer));
     }
 
     #[tokio::test]

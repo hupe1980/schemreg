@@ -63,8 +63,8 @@ match err {
 
 // 0.4.0 — prefer the predicates; they are correct on every backend
 if err.is_not_found()      { /* permanent: the schema does not exist */ }
-else if err.is_auth_error() { /* permanent: rotate credentials */ }
 else if err.is_retryable()  { /* transient: back off */ }
+else if err.is_auth_error() { /* permanent: rotate credentials */ }
 ```
 
 Glue service codes now map to: `EntityNotFoundException` → `Api(40401)`,

@@ -105,16 +105,103 @@ pub enum CacheMiss {
     Message(String),
 }
 
+/// Failure reported by a bearer token callback.
+///
+/// Only classify a failed exchange as transient for transport failures,
+/// throttling or service outages. Rejected credentials are permanent.
+/// Automatic formatting and error chains omit the private cause.
+#[derive(Clone)]
+pub struct TokenError {
+    kind: TokenFailure,
+    cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenFailure {
+    Permanent,
+    Transient,
+    Timeout,
+}
+
+impl TokenError {
+    /// A rejected or malformed credential.
+    #[must_use]
+    pub fn permanent() -> Self {
+        Self {
+            kind: TokenFailure::Permanent,
+            cause: None,
+        }
+    }
+
+    /// A transient exchange failure eligible for the client's retry policy.
+    #[must_use]
+    pub fn transient() -> Self {
+        Self {
+            kind: TokenFailure::Transient,
+            cause: None,
+        }
+    }
+
+    /// The callback reached its own deadline.
+    #[must_use]
+    pub fn timeout() -> Self {
+        Self {
+            kind: TokenFailure::Timeout,
+            cause: None,
+        }
+    }
+
+    /// Attach an application error for explicit inspection.
+    #[must_use]
+    pub fn with_cause(mut self, cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.cause = Some(Arc::new(cause));
+        self
+    }
+
+    /// Inspect the original error. It may contain secrets. Avoid logging it.
+    #[must_use]
+    pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        self.cause.as_deref()
+    }
+
+    /// Whether a later exchange could succeed without changing credentials.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        self.kind != TokenFailure::Permanent
+    }
+
+    /// Whether the callback or the provider reached its deadline.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        self.kind == TokenFailure::Timeout
+    }
+}
+
+impl fmt::Debug for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("TokenError").field(&self.kind).finish()
+    }
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.kind {
+            TokenFailure::Permanent => "bearer credential unavailable",
+            TokenFailure::Transient => "bearer credential temporarily unavailable",
+            TokenFailure::Timeout => "bearer credential refresh timed out",
+        })
+    }
+}
+
+impl std::error::Error for TokenError {}
+
 /// The main error type for schema registry operations.
 #[non_exhaustive]
 #[derive(Debug, Clone, Error)]
 pub enum SchemaRegError {
-    /// The application could not supply a valid credential. No HTTP status.
-    #[error("bearer credential unavailable")]
-    TokenUnavailable,
-    /// The token callback exceeded its deadline. No registry request was sent.
-    #[error("bearer credential refresh timed out")]
-    TokenTimeout,
+    /// Bearer acquisition failed before the registry request.
+    #[error(transparent)]
+    Token(#[from] TokenError),
 
     /// Transport-level failure: DNS, connection refused or reset, timeout, I/O.
     ///
@@ -351,13 +438,10 @@ impl SchemaRegError {
 
     /// Returns `true` if this is an authentication error (HTTP 401/403 or token acquisition).
     ///
-    /// Auth errors require credential rotation and should **not** be retried.
+    /// Check [`is_retryable`](Self::is_retryable) first. Token exchange failures can be transient.
     #[must_use]
     pub fn is_auth_error(&self) -> bool {
-        matches!(
-            self,
-            Self::Auth { .. } | Self::TokenUnavailable | Self::TokenTimeout
-        )
+        matches!(self, Self::Auth { .. } | Self::Token(_))
     }
 
     /// Returns `true` if this is a structured [`Api`](Self::Api) error from the registry.
@@ -473,6 +557,7 @@ impl SchemaRegError {
     /// Returns `true` if the error is likely transient and safe to retry.
     ///
     /// Retryable:
+    /// - token exchange timeouts and explicitly transient provider failures;
     /// - transport-level [`Network`](Self::Network) failures;
     /// - HTTP 429 and every HTTP 5xx response — whatever error code its body
     ///   carries;
@@ -495,6 +580,7 @@ impl SchemaRegError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::Token(error) => error.is_retryable(),
             Self::Network(_) => true,
             Self::Http { status, .. } => *status == 429 || (500..600).contains(status),
             Self::Api {

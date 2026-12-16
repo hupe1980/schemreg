@@ -333,3 +333,16 @@ fn schema_decoder_trait_object_is_send_sync() {
     assert_send_sync::<dyn schemreg::PayloadDecoder>();
     assert_send_sync::<dyn schemreg::PayloadEncoder>();
 }
+
+#[cfg(feature = "glue")]
+#[tokio::test]
+async fn unsupported_glue_lookup_never_delegates_to_registration() {
+    let registry = MockGlueRegistry {
+        schema: glue_schema(),
+    };
+    let err = registry
+        .lookup_schema("events", "string", GlueDataFormat::Avro)
+        .await
+        .unwrap_err();
+    assert!(err.is_not_supported());
+}

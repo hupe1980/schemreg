@@ -1,11 +1,11 @@
 +++
 title = "Documentation"
-description = "Guides for schemreg: Kafka wire formats byte by byte, producer configuration, codecs, caching, backends, resilience, security, and performance."
+description = "Learn how to encode Kafka records in Rust, choose a schema registry, configure authentication and handle cache misses."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
 +++
 
 [Encode your first record](@/docs/quickstart.md), [choose a registry](@/docs/backends.md)
-or [inspect wire bytes](@/docs/wire-formats.md). The [Rust API reference](https://docs.rs/schemreg)
+[configure token refresh](@/docs/security.md#short-lived-bearer-tokens) or [inspect wire bytes](@/docs/wire-formats.md). The [Rust API reference](https://docs.rs/schemreg)
 lists the public types and methods.
