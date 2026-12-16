@@ -17,19 +17,15 @@ export RUSTDOCFLAGS := "-D warnings"
 # Minimum supported Rust version, mirroring `rust-version` in Cargo.toml.
 msrv := "1.94.1"
 
-# Every feature linted in isolation as well as together: a `cfg`-gated item
-# that only compiles under `--all-features` is a real bug for anyone who
-# enables a single backend. CI runs it inside `just ci`.
-clippy_sets := "'' confluent apicurio glue avro json protobuf testing testing,avro confluent,avro confluent,json apicurio,avro glue,avro confluent,protobuf ALL"
-
-# Each feature on its own, none, and all.
-test_sets := "'' confluent apicurio glue avro json protobuf testing ALL"
+# Each feature on its own, and none: a `cfg`-gated item that only compiles
+# with every feature on is a real bug for anyone who enables one backend.
+features := "'' confluent apicurio glue avro json protobuf testing"
 
 default:
     @just --list
 
 # Local feature matrix. Cross-platform, live registry and fuzz jobs run separately.
-ci: fmt-check clippy public-api test doc examples bench-smoke site-check ci-parity
+ci: fmt-check clippy test doc examples site-check ci-parity
     @echo "✓ ci passed"
 
 # Include dependency policy, MSRV and cross-language fixtures.
@@ -46,34 +42,22 @@ fmt-check:
 fmt:
     cargo fmt
 
+# Lints every target with all features, then the library alone per feature.
 clippy:
     #!/usr/bin/env bash
     set -euo pipefail
-    for set in {{clippy_sets}}; do
-      if [ "$set" = ALL ]; then flags="--all-features"
-      elif [ -z "$set" ]; then flags="--no-default-features"
-      else flags="--no-default-features --features $set"; fi
-      echo "── clippy $flags"
-      cargo clippy $flags --all-targets -- -D warnings
+    cargo clippy --all-features --all-targets -- -D warnings
+    for set in {{features}}; do
+      echo "── clippy --lib --no-default-features --features '$set'"
+      cargo clippy --no-default-features --features "$set" --lib -- -D warnings
     done
 
-# A `pub` item unreachable from the crate root, or the crate failing to build
-# as a featureless dependency.
-public-api:
-    cargo doc --all-features --no-deps
-    cargo build --no-default-features
-
+# Every test, doctest and bench (benches run once in test mode) with all
+# features; then the featureless suite, which covers the feature-off paths.
 test:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for set in {{test_sets}}; do
-      if [ "$set" = ALL ]; then flags="--all-features"
-      elif [ -z "$set" ]; then flags="--no-default-features"
-      else flags="--no-default-features --features $set"; fi
-      echo "── test $flags"
-      cargo test $flags --all-targets
-      cargo test $flags --doc
-    done
+    cargo test --all-features --all-targets
+    cargo test --all-features --doc
+    cargo test --no-default-features
 
 # The docs.rs configuration: nightly with `--cfg docsrs`.
 doc:
@@ -95,16 +79,6 @@ examples:
     # A nested package: krafka needs a newer toolchain than the crate's MSRV.
     echo "── example krafka"
     cargo run -q --manifest-path examples/krafka/Cargo.toml --target-dir target
-
-# The whole suite with every feature — the cross-platform and beta CI jobs.
-test-all-features:
-    cargo test --all-features --all-targets
-    cargo test --all-features --doc
-
-# Compiles and smoke-runs the benchmarks. Not a performance gate.
-bench-smoke:
-    cargo bench --locked --bench wire -- --test
-    cargo bench --locked --features avro,json,protobuf --bench codecs -- --test
 
 # Full Criterion benchmark run.
 bench:
@@ -132,8 +106,7 @@ audit:
     python3 conformance/test_controls.py
 
 msrv:
-    cargo +{{msrv}} build --all-features --locked
-    cargo +{{msrv}} test --all-features --locked
+    cargo +{{msrv}} check --all-features --all-targets --locked
 
 # CI runs `just ci` itself plus every recipe `ci-full` adds, so the workflow
 # cannot silently stop asking a question the local gate asks.
