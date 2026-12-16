@@ -21,12 +21,12 @@ fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let expected = rt.block_on(enc.encode(&value, "orders", side)).unwrap();
-    assert!(expected == enc.try_encode(&value, "orders", side).unwrap());
+    let expected = rt.block_on(enc.encode(&value, "orders", side, ())).unwrap();
+    assert!(expected == enc.try_encode(&value, "orders", side, ()).unwrap());
     println!("workers,p50_ns,p95_ns,p99_ns");
     for workers in [1, 4, 16] {
         let [p50, p95, p99] = latency::measure(workers, || {
-            std::hint::black_box(enc.try_encode(&value, "orders", side).unwrap());
+            std::hint::black_box(enc.try_encode(&value, "orders", side, ()).unwrap());
         })
         .unwrap();
         println!("{workers},{p50},{p95},{p99}");

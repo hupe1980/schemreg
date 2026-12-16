@@ -1,5 +1,5 @@
 +++
-title = "Retries and registry errors"
+title = "Schema registry retries and error handling"
 description = "Handle timeouts, throttling and credential failures in Rust with RetryPolicy and is_retryable() for Confluent, Apicurio and AWS Glue."
 weight = 8
 +++
@@ -7,7 +7,9 @@ weight = 8
 Confluent and Apicurio clients retry transient HTTP failures. Check
 `is_retryable()` before adding another attempt at the application level.
 
-## What is retried
+## Which registry errors are retried?
+
+Transport failures, HTTP 429 and 5xx, and transient token failures are retried with jittered back-off. A refused TLS handshake and every other error return at once.
 
 | Scenario | Behaviour |
 |---|---|
@@ -50,7 +52,7 @@ Both forms of RFC 9110 §10.2.3 are understood: delta-seconds
 The client honours the server delay up to `max_backoff`, without jitter.
 Unsupported date formats fall back to the retry policy.
 
-## Classifying errors yourself
+## How do I classify registry errors?
 
 Check `is_retryable()` before `is_auth_error()`. A transient token
 exchange failure satisfies both predicates. A rejected credential is permanent.
@@ -85,7 +87,7 @@ Request bodies are capped at 4 MiB and responses at 16 MiB, the latter enforced
 from `Content-Length` *before* reading and again while streaming. See
 [Security](@/docs/security.md) for the full list of bounds.
 
-## Health checks
+## How do I check registry health?
 
 Every client exposes a lightweight probe for readiness endpoints and startup
 preflight:

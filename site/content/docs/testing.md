@@ -4,6 +4,10 @@ description = "Verify Kafka wire bytes with Confluent Python and AWS Glue Java f
 weight = 11
 +++
 
+This page covers how schemreg itself is verified. To test **your own**
+producers and consumers offline, use the
+[in-memory registry](@/docs/test-registry.md).
+
 ## Which check should I run?
 
 Run these commands from a checkout with [just](https://just.systems/) installed.

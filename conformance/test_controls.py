@@ -65,7 +65,7 @@ esac
     def test_timeout_holds_candidate_without_printing_manifest(self):
         timeout = subprocess.TimeoutExpired(["cargo"], 1200, stderr=b"private-marker")
         output = io.StringIO()
-        with patch("subprocess.check_output", return_value="cargo-semver-checks 0.51.0"), \
+        with patch("subprocess.check_output", return_value="cargo-semver-checks 0.52.0"), \
              patch("subprocess.run", side_effect=timeout) as command, contextlib.redirect_stdout(output):
             with self.assertRaises(SystemExit) as failure:
                 runpy.run_path("conformance/downstream/check.py")

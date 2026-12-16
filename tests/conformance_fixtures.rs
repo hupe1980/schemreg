@@ -466,7 +466,10 @@ mod through_the_codecs {
             (Some(header), Some(payload)) => WireRecord::from_headers(
                 f.target,
                 Bytes::copy_from_slice(payload),
-                [(f.header_name.as_deref().unwrap(), header.as_slice())],
+                &vec![(
+                    f.header_name.clone().unwrap(),
+                    Bytes::copy_from_slice(header),
+                )],
             ),
             _ => WireRecord::from(f.framed().to_vec()),
         }
@@ -476,7 +479,7 @@ mod through_the_codecs {
     async fn avro_fixtures_decode_to_the_value_the_reference_serialized() {
         for f in fixtures().iter().filter(|f| f.schema_type == "AVRO") {
             let decoded = AvroSchemaDecoder::new(seeded(f, SchemaType::Avro))
-                .decode(record(f))
+                .decode_value(record(f))
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", f.name));
             let expected = apache_avro::types::Value::Record(vec![
@@ -493,8 +496,12 @@ mod through_the_codecs {
     #[tokio::test]
     async fn json_fixtures_decode_and_validate() {
         for f in fixtures().iter().filter(|f| f.schema_type == "JSON") {
-            let decoded = JsonSchemaDecoder::with_validation(seeded(f, SchemaType::Json))
-                .decode(record(f))
+            let decoded = JsonSchemaDecoder::builder()
+                .registry(seeded(f, SchemaType::Json))
+                .validate(true)
+                .build()
+                .expect("decoder builds")
+                .decode::<serde_json::Value>(record(f))
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_eq!(decoded, serde_json::json!({"id": "order-2", "quantity": 7}));

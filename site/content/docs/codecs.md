@@ -1,5 +1,5 @@
 +++
-title = "Avro, JSON Schema and Protobuf codecs"
+title = "Avro, JSON Schema and Protobuf codecs for Kafka"
 description = "Encode and decode Kafka records in Rust. Resolve Avro references, validate JSON Schema and check Protobuf message types."
 weight = 4
 +++
@@ -11,16 +11,16 @@ Two layers sit on top of the wire format.
 | **Framing only** | `ConfluentSchemaEncoder`, `WireFormatDecoder` | bytes you already serialised |
 | **Serialise + frame** | `AvroSchemaEncoder`, `JsonSchemaEncoder`, `ProtobufSchemaEncoder` and their decoders | a typed value |
 
-The framing layer implements the object-safe `PayloadEncoder` / `PayloadDecoder`
-traits, which is what makes it droppable into a Kafka client's serializer hook.
+Every encoder has the same shape: `encode(value, topic, target, headers)` and its
+cache-only twin `try_encode`. The headers are the record's outbound headers, or
+`()` for none; see [placement](@/docs/producers.md#3-prefix-or-header).
 
 Every decoder takes a [`WireRecord`](https://docs.rs/schemreg/latest/schemreg/struct.WireRecord.html):
 plain `Bytes` convert into one for prefix-framed records, and
 `WireRecord::from_headers(target, value, headers)` adds the record's schema-id
 header, which is then read first — Confluent's own order. The Protobuf
-message-index path is taken from the header in that case too.
-The typed codecs take a value rather than bytes, so they cannot implement those
-traits — call them directly.
+message-index path is taken from the header in that case too. Every async
+`decode` has a cache-only `try_decode` twin.
 
 All of them share the [producer configuration](@/docs/producers.md) settings and
 the same bounded, coalescing caches.
@@ -28,7 +28,6 @@ the same bounded, coalescing caches.
 ## Avro
 
 ```rust,ignore
-use apache_avro::types::Value;
 use schemreg::{AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget};
 
 let encoder = AvroSchemaEncoder::builder()
@@ -36,15 +35,14 @@ let encoder = AvroSchemaEncoder::builder()
     .schema(ORDER_SCHEMA)
     .build()?;
 
-let value = Value::Record(vec![("id".to_string(), Value::String("o-1".into()))]);
-let framed = encoder.encode(value, "orders", EncodeTarget::Value).await?;
+let framed = encoder.encode(&order, "orders", EncodeTarget::Value, ()).await?;
 
 let decoder = AvroSchemaDecoder::new(cached);
-let decoded: Value = decoder.decode(framed).await?;
+let decoded: Order = decoder.decode(framed).await?;
 ```
 
-`encode_ser` and `decode_de` take and return any `serde` type instead of an
-`apache_avro::types::Value`.
+`encode` and `decode` take and return any `serde` type. To work with
+`apache_avro::types::Value` directly, use `encode_value` and `decode_value`.
 
 The schema is parsed once at `build()`, so a syntax error surfaces at
 construction rather than at the first encode. The record name for the
@@ -148,20 +146,22 @@ use schemreg::{EncodeTarget, JsonSchemaDecoder, JsonSchemaEncoder};
 let encoder = JsonSchemaEncoder::builder()
     .registry(cached.clone())
     .schema(ORDER_SCHEMA)
-    .validate_on_encode(true)       // the default
+    .validate(true)                 // the default
     .build()?;
 
-let framed = encoder
-    .encode(&serde_json::json!({ "id": 1, "name": "Widget" }), "orders", EncodeTarget::Value)
-    .await?;
+let framed = encoder.encode(&order, "orders", EncodeTarget::Value, ()).await?;
+
+let decoder = JsonSchemaDecoder::builder().registry(cached).validate(true).build()?;
+let order: Order = decoder.decode(framed).await?;
 ```
 
 Encoders validate by default. With `UseLatestVersion`, the value must pass
 both the local and selected writer schemas. Disabling validation skips
 per-record checks. The encoder still compiles the local schema at build time.
 
-Decoders parse JSON without schema validation by default. Choose
-`JsonSchemaDecoder::with_validation` to validate incoming records.
+Decoders parse JSON without schema validation by default and deserialize
+straight into your type. `validate(true)` on the decoder builder checks each
+record against its writer schema first.
 
 ### `$ref` across subjects
 
@@ -209,22 +209,24 @@ let encoder = ProtobufSchemaEncoder::builder()
     .descriptor(Order::default().descriptor())   // ← path derived from here
     .build()?;
 
-let framed = encoder.encode(&order, "orders", EncodeTarget::Value).await?;
+let framed = encoder.encode(&order, "orders", EncodeTarget::Value, ()).await?;
 ```
 
 `schema` is the file content the registry stores, so consumers in other
 languages resolve it by ID. `descriptor` is the compiled type — obtain one from
 `prost-reflect`, typically via `prost-build` with `file_descriptor_set_path`.
 
-### Verifying the message type
+### How do I verify the Protobuf message type?
 
 A Protobuf payload does not identify its own type. Decoding `Invoice` bytes as
 an `Order` usually *succeeds*, silently, producing a struct full of defaults and
 unknown fields:
 
 ```rust,ignore
-let decoder = ProtobufSchemaDecoder::new(cached)
-    .with_expected_descriptor(&Order::default().descriptor())?;
+let decoder = ProtobufSchemaDecoder::builder()
+    .registry(cached)
+    .expected_descriptor(Order::default().descriptor())
+    .build()?;
 
 let order: Order = decoder.decode(framed)?;   // synchronous; wrong path ⇒ WireFormat error
 ```
@@ -237,16 +239,17 @@ of any file is `[0]`. When several files share a topic, compare
 For routing, `unframe` strips the header and reports the message-index path
 without decoding, so a dispatcher can pick the concrete type first.
 
-## Cache sizing
+## How large are the codec caches?
 
 Each decoder keeps a bounded, coalescing cache of parsed schemas or compiled
 validators, keyed by the wire identifier; each encoder keeps one of resolved
-subjects. Defaults are 1 000 entries.
+subjects. Every builder takes `cache_capacity(n)`; the default is
+`DEFAULT_CACHE_CAPACITY` (1 000).
 
 ```rust,ignore
-AvroSchemaDecoder::builder().registry(registry).max_cache_entries(4096).build()?;
-JsonSchemaDecoder::new(registry).with_max_cache_entries(4096);
-AvroSchemaEncoder::builder().max_subject_cache_entries(64) /* … */.build()?;
+AvroSchemaDecoder::builder().registry(registry).cache_capacity(4096).build()?;
+JsonSchemaDecoder::builder().registry(registry).cache_capacity(4096).build()?;
+AvroSchemaEncoder::builder().cache_capacity(64) /* … */.build()?;
 ```
 
 Thirty-two consumers hitting a cold schema ID compile it once, not thirty-two

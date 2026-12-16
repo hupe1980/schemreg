@@ -218,6 +218,7 @@ async fn first_message_uses_the_optimised_single_byte_index() {
             &message("shop.Order", "id", "A-1"),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -238,6 +239,7 @@ async fn nested_message_uses_the_zigzag_multi_segment_index() {
             &message("shop.Invoice.Line", "sku", "SKU-9"),
             "invoices",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -259,6 +261,7 @@ async fn round_trip_preserves_the_message() {
             &message("shop.Order", "id", "order-42"),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -284,6 +287,7 @@ async fn round_trip_works_for_a_nested_message() {
             &message("shop.Invoice.Line", "sku", "WIDGET"),
             "invoices",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -312,6 +316,7 @@ async fn the_registered_schema_is_resolvable_from_a_framed_message() {
             &message("shop.Order", "id", "x"),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -340,12 +345,15 @@ async fn a_mismatched_message_type_is_rejected() {
             &message("shop.Invoice", "id", "INV-1"),
             "invoices",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
 
-    let order_decoder = ProtobufSchemaDecoder::new(Arc::clone(&reg))
-        .with_expected_descriptor(&descriptor("shop.Order"))
+    let order_decoder = ProtobufSchemaDecoder::builder()
+        .registry(Arc::clone(&reg))
+        .expected_descriptor(descriptor("shop.Order"))
+        .build()
         .unwrap();
 
     let err = order_decoder
@@ -367,12 +375,15 @@ async fn a_matching_message_type_is_accepted() {
             &message("shop.Order", "id", "ok"),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
 
-    ProtobufSchemaDecoder::new(Arc::clone(&reg))
-        .with_expected_descriptor(&descriptor("shop.Order"))
+    ProtobufSchemaDecoder::builder()
+        .registry(Arc::clone(&reg))
+        .expected_descriptor(descriptor("shop.Order"))
+        .build()
         .unwrap()
         .unframe(&framed)
         .expect("a matching type must be accepted");
@@ -388,6 +399,7 @@ async fn without_an_expected_descriptor_any_type_unframes() {
             &message("shop.Invoice", "id", "INV"),
             "mixed",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -420,6 +432,7 @@ async fn record_name_strategy_uses_the_descriptor_full_name() {
             &message("shop.Invoice.Line", "sku", "S"),
             "any-topic",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -441,6 +454,7 @@ async fn the_schema_is_registered_once_per_subject() {
                 &message("shop.Order", "id", "x"),
                 "orders",
                 EncodeTarget::Value,
+                (),
             )
             .await
             .unwrap();
@@ -454,6 +468,7 @@ async fn the_schema_is_registered_once_per_subject() {
             &message("shop.Order", "id", "x"),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -479,6 +494,7 @@ async fn concurrent_first_encodes_coalesce_into_one_registration() {
                     &message("shop.Order", "id", "x"),
                     "orders",
                     EncodeTarget::Value,
+                    (),
                 )
                 .await
         }));
@@ -505,6 +521,7 @@ async fn key_and_value_resolve_to_distinct_subjects() {
             &message("shop.Order", "id", "v"),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .unwrap();
@@ -513,6 +530,7 @@ async fn key_and_value_resolve_to_distinct_subjects() {
             &message("shop.Order", "id", "k"),
             "orders",
             EncodeTarget::Key,
+            (),
         )
         .await
         .unwrap();

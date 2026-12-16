@@ -20,8 +20,7 @@ The five tracked seeds are synthetic. New corpus entries and failures stay
 local. Never add production records. Replay a local failure with
 `just fuzz-replay PATH`, minimize with `just fuzz-minimize PATH`, then add
 the smallest deterministic case to tests/adversarial.rs. The full-width
-ZigZag regression originated here. CI runs smoke on pushes, pull requests
-and the weekly schedule. The scheduled job also runs `just fuzz-weekly`
-for a ten-minute campaign and a coverage replay with llvm-tools-preview.
-Only the LLVM profile is uploaded, with seven days of retention. This target does not exercise registry networking,
+ZigZag regression originated here. CI runs smoke on pushes and pull requests.
+Run `just fuzz-weekly` locally for a ten-minute campaign and a coverage
+replay with llvm-tools-preview. This target does not exercise registry networking,
 descriptor compilation, SDK operations or Glue ZLIB expansion.

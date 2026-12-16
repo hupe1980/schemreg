@@ -153,7 +153,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // ── 1. Wrap the custom backend with a bounded cache ───────────────────
 
     let backend = InMemorySchemaBackend::new();
-    let cached = CachedSchemaRegistry::with_max_entries(backend, 100);
+    let cached = CachedSchemaRegistry::with_capacity(backend, 100);
 
     // ── 2. Inspect subjects via the underlying backend ────────────────────
 

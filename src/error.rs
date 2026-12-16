@@ -290,9 +290,45 @@ pub enum SchemaRegError {
     /// asynchronously before retrying. It can be evicted again.
     #[error("not cached: {0}")]
     NotCached(CacheMiss),
+
+    /// The schema carries data-contract rules that apply to this operation,
+    /// and this crate does not execute rules — see [`crate::contract`].
+    /// Permanent: retrying cannot help. Set
+    /// [`RulePolicy::Ignore`](crate::RulePolicy::Ignore) only where the rules
+    /// are enforced elsewhere.
+    #[error("data-contract rules refused{}: {rules}", subject.as_deref().map(|s| format!(" for subject '{s}'")).unwrap_or_default())]
+    RuleRefused {
+        /// The subject, when known.
+        subject: Option<String>,
+        /// The applicable rules: name, type, kind and mode of each.
+        rules: String,
+    },
 }
 
 impl SchemaRegError {
+    #[cold]
+    #[cfg_attr(
+        not(any(
+            feature = "confluent",
+            feature = "avro",
+            feature = "json",
+            feature = "protobuf"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn rule_refused(subject: Option<&str>, rules: String) -> Self {
+        Self::RuleRefused {
+            subject: subject.map(str::to_owned),
+            rules,
+        }
+    }
+
+    /// Whether a schema's data-contract rules stopped the operation.
+    #[must_use]
+    pub fn is_rule_refused(&self) -> bool {
+        matches!(self, Self::RuleRefused { .. })
+    }
+
     /// One error that stands for a batch of per-ID failures, so the predicates
     /// still classify it: a retryable one if any, else the first.
     pub(crate) fn representative<K>(failures: Vec<(K, SchemaRegError)>) -> SchemaRegError {

@@ -506,6 +506,11 @@ pub struct Schema {
     pub subject: Option<Arc<str>>,
     /// References to other schemas.
     pub references: Vec<SchemaReference>,
+    /// Data-contract metadata, when the registry reports any.
+    pub metadata: Option<Arc<crate::contract::ContractMetadata>>,
+    /// Data-contract rules, when the registry reports any. Codecs refuse a
+    /// schema whose rules apply — see [`crate::contract`].
+    pub rule_set: Option<Arc<crate::contract::RuleSet>>,
 }
 
 impl Schema {
@@ -545,6 +550,8 @@ impl Schema {
             version: None,
             subject: None,
             references: Vec::new(),
+            metadata: None,
+            rule_set: None,
         }
     }
 
@@ -564,6 +571,20 @@ impl Schema {
     #[must_use]
     pub fn with_references(mut self, references: Vec<SchemaReference>) -> Self {
         self.references = references;
+        self
+    }
+
+    /// Set the data-contract metadata.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: crate::contract::ContractMetadata) -> Self {
+        self.metadata = Some(Arc::new(metadata));
+        self
+    }
+
+    /// Set the data-contract rules.
+    #[must_use]
+    pub fn with_rule_set(mut self, rule_set: crate::contract::RuleSet) -> Self {
+        self.rule_set = Some(Arc::new(rule_set));
         self
     }
 
@@ -688,6 +709,20 @@ pub enum EncodeTarget {
 }
 
 impl EncodeTarget {
+    /// Maps a client library's `is_key` flag (krafka, rdkafka serde hooks) to a target.
+    ///
+    /// ```rust
+    /// use schemreg::EncodeTarget;
+    ///
+    /// assert_eq!(EncodeTarget::from_is_key(true), EncodeTarget::Key);
+    /// assert_eq!(EncodeTarget::from_is_key(false), EncodeTarget::Value);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn from_is_key(is_key: bool) -> Self {
+        if is_key { Self::Key } else { Self::Value }
+    }
+
     /// Returns `true` if this is [`EncodeTarget::Key`].
     #[inline]
     pub fn is_key(self) -> bool {

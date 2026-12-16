@@ -336,3 +336,73 @@ fn protobuf_rejects_extreme_zigzag_and_overflow_without_panicking() {
     raw[9] = 2;
     assert!(schemreg::decode_protobuf_message_indexes(&raw).is_err());
 }
+
+// ── JSON Schema: registry-served `$ref` chains ─────────────────────────────
+
+/// A `$ref` chain of `len` local definitions ending in `"type": "integer"`;
+/// with `cycle`, the last definition points back to the first instead.
+#[cfg(all(feature = "json", feature = "testing"))]
+fn ref_chain(len: usize, cycle: bool) -> String {
+    let mut defs = serde_json::Map::new();
+    for i in 0..len {
+        let next = if i + 1 < len {
+            serde_json::json!({ "$ref": format!("#/$defs/d{}", i + 1) })
+        } else if cycle {
+            serde_json::json!({ "$ref": "#/$defs/d0" })
+        } else {
+            serde_json::json!({ "type": "integer" })
+        };
+        defs.insert(format!("d{i}"), next);
+    }
+    serde_json::json!({ "$ref": "#/$defs/d0", "$defs": defs }).to_string()
+}
+
+/// A long or cyclic `$ref` chain served by the registry neither overflows the
+/// stack nor hangs the validating decoder (jsonschema ≥ 0.65).
+#[cfg(all(feature = "json", feature = "testing"))]
+#[tokio::test]
+async fn json_long_and_cyclic_ref_chains_from_the_registry_terminate() {
+    use schemreg::testing::InMemoryRegistry;
+    use schemreg::{
+        EncodeTarget, JsonSchemaDecoder, JsonSchemaEncoder, SchemaRegistryClient, SchemaType,
+    };
+
+    let registry = InMemoryRegistry::new();
+    // 1 000 links is far beyond any real schema. Unoptimized builds recurse
+    // per link: about 5 000 links overflow a 1 MiB stack (the Windows main
+    // thread). Release builds were checked to 200 000 links on 1 MiB.
+    let long = ref_chain(1_000, false);
+    let encoder = JsonSchemaEncoder::builder()
+        .registry(registry.clone())
+        .schema(long)
+        .build()
+        .expect("a long chain compiles");
+    let bytes = encoder
+        .encode(&7, "chain", EncodeTarget::Value, ())
+        .await
+        .expect("an integer satisfies the chain");
+    assert!(
+        encoder
+            .encode(&"seven", "chain", EncodeTarget::Value, ())
+            .await
+            .is_err(),
+        "a string must not satisfy a chain ending in integer"
+    );
+    let decoder = JsonSchemaDecoder::builder()
+        .registry(registry.clone())
+        .validate(true)
+        .build()
+        .expect("decoder");
+    let n: i64 = decoder.decode(bytes).await.expect("validated decode");
+    assert_eq!(n, 7);
+
+    // A cycle with no terminal type: compiling or validating must finish,
+    // with either outcome, rather than recurse without bound.
+    let cyclic = ref_chain(64, true);
+    let id = registry
+        .register_schema("cycle-value", &cyclic, SchemaType::Json, &[])
+        .await
+        .expect("register");
+    let framed = schemreg::encode_wire_format(id, b"7");
+    let _ = decoder.decode::<serde_json::Value>(framed).await;
+}

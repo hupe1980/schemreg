@@ -19,11 +19,11 @@ msrv := "1.94.1"
 
 # Every feature linted in isolation as well as together: a `cfg`-gated item
 # that only compiles under `--all-features` is a real bug for anyone who
-# enables a single backend. Mirrors the `clippy` job's matrix.
-clippy_sets := "'' confluent apicurio glue avro json protobuf confluent,avro confluent,json apicurio,avro glue,avro confluent,protobuf ALL"
+# enables a single backend. CI runs it inside `just ci`.
+clippy_sets := "'' confluent apicurio glue avro json protobuf testing testing,avro confluent,avro confluent,json apicurio,avro glue,avro confluent,protobuf ALL"
 
 # Each feature on its own, none, and all.
-test_sets := "'' confluent apicurio glue avro json protobuf ALL"
+test_sets := "'' confluent apicurio glue avro json protobuf testing ALL"
 
 default:
     @just --list
@@ -58,7 +58,7 @@ clippy:
     done
 
 # A `pub` item unreachable from the crate root, or the crate failing to build
-# as a featureless dependency. Mirrors the `public-api` job.
+# as a featureless dependency.
 public-api:
     cargo doc --all-features --no-deps
     cargo build --no-default-features
@@ -75,7 +75,7 @@ test:
       cargo test $flags --doc
     done
 
-# The docs.rs configuration: nightly with `--cfg docsrs`. Mirrors the `docs` job.
+# The docs.rs configuration: nightly with `--cfg docsrs`.
 doc:
     RUSTDOCFLAGS="-D warnings --cfg docsrs" cargo +nightly doc --all-features --no-deps
 
@@ -111,8 +111,8 @@ bench:
     cargo bench --locked --bench wire
     cargo bench --locked --features avro,json,protobuf --bench codecs
 
-# Builds the site and resolves internal links. CI also fetches external links;
-# locally that is `just site-check-external`, since it needs the network.
+# Builds the site and resolves internal links. External links need the network:
+# run `just site-check-external` by hand.
 site-check:
     zola --root site build
     zola --root site check --skip-external-links
@@ -135,20 +135,20 @@ msrv:
     cargo +{{msrv}} build --all-features --locked
     cargo +{{msrv}} test --all-features --locked
 
-# Every recipe `ci` and `ci-full` depend on must be run by a CI step, so the
-# workflow cannot silently stop asking a question the local gate asks.
+# CI runs `just ci` itself plus every recipe `ci-full` adds, so the workflow
+# cannot silently stop asking a question the local gate asks.
 ci-parity:
     #!/usr/bin/env bash
     set -euo pipefail
     missing=0
-    recipes="$(sed -nE 's/^ci(-full)?: *//p' justfile | tr ' ' '\n' | grep -vx -e ci -e ci-parity -e '' | sort -u)"
-    [ -n "$recipes" ] || { echo "✗ found no gate recipes — has the ci recipe been renamed?"; exit 1; }
-    for recipe in $recipes; do
-      if ! grep -qE "just ${recipe}( |\$|\")" .github/workflows/ci.yml; then
+    extras="$(sed -nE 's/^ci-full: *//p' justfile | tr ' ' '\n' | grep -vx -e ci -e '' | sort -u)"
+    [ -n "$extras" ] || { echo "✗ found no ci-full recipes — has it been renamed?"; exit 1; }
+    for recipe in ci $extras; do
+      if ! grep -qE "run: just ${recipe}\$" .github/workflows/ci.yml; then
         echo "✗ recipe '$recipe' is in the gate but no CI step runs it"; missing=1
       fi
     done
-    [ "$missing" = 0 ] && echo "✓ all $(echo "$recipes" | wc -l | tr -d ' ') gate recipes have a CI step"
+    [ "$missing" = 0 ] && echo "✓ ci and $(echo "$extras" | wc -l | tr -d ' ') ci-full recipes have a CI step"
 
 # Regenerates the wire-format fixtures with the official confluent-kafka
 # serializers, fails if they drifted, and decodes them. Needs Docker.

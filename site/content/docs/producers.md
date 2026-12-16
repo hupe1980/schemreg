@@ -4,10 +4,9 @@ description = "Choose read-only lookup, registration or the latest schema. Send 
 weight = 3
 +++
 
-Before a producer can write a byte it has to answer two questions. Both are
-builder settings on every encoder — `ConfluentSchemaEncoder`,
-`AvroSchemaEncoder`, `JsonSchemaEncoder`, `ProtobufSchemaEncoder` — and both
-default to the least surprising answer.
+Three builder settings, the same on every encoder, decide what a producer
+writes: which identifier a subject resolves to, which wire format carries it,
+and where it travels. Each defaults to the safest answer.
 
 ## 1. Which identifier does this subject resolve to?
 
@@ -16,11 +15,14 @@ default to the least surprising answer.
 | `AutoRegister` *(default)* | `POST /subjects/{s}/versions` | `Subject:Write` | the application owns its schemas |
 | `LookupOnly` | `POST /subjects/{s}` | `Subject:Read` | **CI owns the schemas** |
 | `UseLatestVersion` | `GET /subjects/{s}/versions/latest` | `Subject:Read` | schemas evolve centrally and producers follow |
+| `UseLatestWithMetadata` | `GET /subjects/{s}/metadata?key=…&value=…` | `Subject:Read` | producers stay on one major version while minor versions roll out |
 
 [`SchemaResolution`]: https://docs.rs/schemreg/latest/schemreg/resolver/enum.SchemaResolution.html
 
-These mirror the Confluent Java serdes' `auto.register.schemas` and
-`use.latest.version`, including their defaults.
+These mirror the Confluent Java serdes' `auto.register.schemas`,
+`use.latest.version` and `use.latest.with.metadata`, including their defaults.
+Select the metadata with `.latest_metadata("major", "2")` on the builder; see
+[Data contracts](@/docs/data-contracts.md).
 
 ### The default writes to your registry
 
@@ -79,7 +81,7 @@ encoder.invalidate_subject("orders-value");
 
 `prepare(topic, target)` resolves a subject ahead of time. Call it at startup to
 surface a missing or unreadable subject before the first record, and before
-using the synchronous `try_encode*` methods, which only read this cache.
+using the synchronous `try_encode` methods, which only read this cache.
 
 ## 2. Which framing carries it?
 
@@ -107,8 +109,8 @@ cross-region replication that would otherwise need every prefix rewritten.
 In the *prefix*, `SchemaGuid` writes bytes no Confluent serializer writes by
 default — Confluent's own GUID placement is the header. Current Confluent
 deserializers read both; consumers older than Confluent Platform 8 read
-neither. When the consumers are Confluent clients, `encode_with_header` with
-`SchemaGuid` is the placement that matches what they produce themselves.
+neither. When the consumers are Confluent clients, header placement with
+`SchemaGuid` matches what they produce themselves.
 
 Against a registry that reports no GUID this is a `NotSupported` error, never a
 frame built from an invented identifier. Combined with `AutoRegister` it costs
@@ -118,29 +120,43 @@ response they already make.
 
 ## 3. Prefix or header?
 
-A per-call choice, not a builder setting. `encode` puts the prefix in front of
-the payload; `encode_with_header` returns the same bytes as a Kafka header value
-with the payload left **unframed**:
+A builder setting, like the other two. [`SchemaIdPlacement::Prefix`] *(default)*
+puts the identifier in front of the payload. `SchemaIdPlacement::Header` writes
+it to `__key_schema_id` or `__value_schema_id` and leaves the payload **unframed**:
 
 ```rust,ignore
-let record = encoder
-    .encode_with_header(order, "orders", EncodeTarget::Value)
-    .await?;
+use schemreg::SchemaIdPlacement;
 
-record.header_name;    // "__value_schema_id"
-record.header_value;   // the prefix bytes
-record.payload;        // serialised, and unframed
+let encoder = AvroSchemaEncoder::builder()
+    .registry(cached.clone())
+    .schema(ORDER_SCHEMA)
+    .framing(Framing::SchemaGuid)
+    .placement(SchemaIdPlacement::Header)
+    .build()?;
+
+let mut headers = Vec::<(String, Bytes)>::new();
+let payload = encoder.encode(&order, "orders", EncodeTarget::Value, &mut headers).await?;
+// headers now holds exactly one ("__value_schema_id", <GUID header>)
 ```
 
-Write **both**. A consumer that never sees the header has nothing to look the
-schema up by. See [Using it with a Kafka client](@/docs/kafka-integration.md)
+Every encode takes the record's headers, whatever the placement. Prefix
+placement removes a stale schema-ID header for that side; header placement
+replaces it. Pass `()` for a record without headers; under header placement
+that is a configuration error, because the identifier would be lost.
+
+[`SchemaIdPlacement::Prefix`]: https://docs.rs/schemreg/latest/schemreg/wire/enum.SchemaIdPlacement.html
+
+Send the payload **and** the headers. A consumer that never sees the header
+has nothing to look the schema up by. See [Using it with a Kafka client](@/docs/kafka-integration.md)
 for the producer and consumer sides wired to a broker.
 
 Confluent's own header serializer only ever emits a GUID, so
 `Framing::SchemaGuid` is the interoperable choice here; an ID is accepted so
 that header placement also works against a registry that has none.
 
-## Subject name strategies
+## How are subject names derived?
+
+From the topic by default (`{topic}-value`); the strategy is a builder setting.
 
 | Strategy | Produces |
 |---|---|
@@ -154,18 +170,18 @@ The Avro and Protobuf encoders extract the record name from the schema or
 descriptor automatically. The JSON encoder needs it supplied via
 `record_name` on the builder, because a JSON Schema has no mandatory name field.
 
-A `Custom` strategy that derives subjects from message *content* is the one case
-where the per-subject cache is not bounded by configuration; that is what
-`max_subject_cache_entries` is for.
+A `Custom` strategy that derives subjects from message *content* can produce
+many subjects; `cache_capacity` on the builder bounds the per-subject cache.
 
-## Observing what a producer resolved
+## How do I see what a producer resolved?
 
-None of these trigger a registration:
+Read the encoder's cache; none of these calls registers anything:
 
 ```rust,ignore
 encoder.cached_schema_key("orders-value");   // Option<SchemaKey>
 encoder.cached_schema_id("orders-value");    // Option<SchemaId>, None under GUID framing
 encoder.cached_subject_count();
+encoder.stats();                             // CacheStats for the subject cache
 ```
 
 ## Read-only lookups without an encoder

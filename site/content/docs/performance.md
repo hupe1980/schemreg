@@ -24,8 +24,10 @@ Protobuf indexes, Glue decompression and typed decoding add separate work.
 
 - `CachedSchemaRegistry` defaults to 1,000 entries per ID or GUID cache.
   Both indexes can share one `Arc<Schema>`.
-- `max_subject_cache_entries` limits each encoder separately. Size it for
-  the number of active subjects.
+- Every codec builder takes `cache_capacity(n)`; each encoder and decoder
+  bounds its own cache. Size an encoder for the number of active subjects.
+- Check `stats()` under production load: a low `hit_ratio()` or growing
+  `evictions` means a cache is too small. See [Observability](@/docs/observability.md).
 - `warm_cache` fetches up to 16 IDs concurrently. Successful entries survive
   a partial failure.
 - Use `max_concurrent_requests` to limit requests for distinct keys.

@@ -570,6 +570,8 @@ impl ApicurioSchemaRegistry {
             version: None,
             subject: None,
             references: Vec::new(),
+            metadata: None,
+            rule_set: None,
         }))
     }
 
@@ -612,6 +614,8 @@ impl ApicurioSchemaRegistry {
             version: None,
             subject: None,
             references: Vec::new(),
+            metadata: None,
+            rule_set: None,
         }))
     }
 
@@ -715,6 +719,8 @@ impl ApicurioSchemaRegistry {
             version: meta.version.as_ref().and_then(Self::parse_version),
             subject: Some(resolved_subject),
             references: Vec::new(),
+            metadata: None,
+            rule_set: None,
         }))
     }
 
@@ -938,6 +944,8 @@ impl ApicurioSchemaRegistry {
             version: hit.version.as_ref().and_then(Self::parse_version),
             subject: Some(resolved_subject),
             references: Vec::new(),
+            metadata: None,
+            rule_set: None,
         })))
     }
 

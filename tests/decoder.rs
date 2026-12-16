@@ -301,37 +301,27 @@ async fn decoder_with_confluent_and_glue_glue_path() {
     ));
 }
 
-// ── PayloadDecoder trait object ────────────────────────────────────────────
+// ── Shared decoder ─────────────────────────────────────────────────────────
 
-/// `WireFormatDecoder` is the crate's object-safe framing stripper. Without an
-/// implementor, `PayloadDecoder` would be a trait nobody could use.
+/// `WireFormatDecoder` is the crate's framing stripper; it must be shareable
+/// behind an `Arc` and return the header-stripped payload.
 #[tokio::test]
-async fn wire_format_decoder_is_usable_as_a_schema_decoder_trait_object() {
-    use schemreg::{EncodeTarget, PayloadDecoder};
-
-    let decoder: Arc<dyn PayloadDecoder> =
-        Arc::new(WireFormatDecoder::confluent(MockConfluentRegistry {
-            schema: avro_schema(1),
-        }));
+async fn wire_format_decoder_strips_framing_behind_an_arc() {
+    let decoder = Arc::new(WireFormatDecoder::confluent(MockConfluentRegistry {
+        schema: avro_schema(1),
+    }));
 
     let framed = confluent_framed(1, b"inner-payload");
-    let payload = decoder
-        .decode(framed.into(), "orders", EncodeTarget::Value)
+    let msg = decoder
+        .decode(framed)
         .await
-        .expect("decode through the trait object");
+        .expect("decode through the shared decoder");
 
     assert_eq!(
-        &payload[..],
+        &msg.payload[..],
         b"inner-payload",
-        "the trait object must return the header-stripped payload"
+        "the decoder must return the header-stripped payload"
     );
-}
-
-#[test]
-fn schema_decoder_trait_object_is_send_sync() {
-    fn assert_send_sync<T: Send + Sync + ?Sized>() {}
-    assert_send_sync::<dyn schemreg::PayloadDecoder>();
-    assert_send_sync::<dyn schemreg::PayloadEncoder>();
 }
 
 #[cfg(feature = "glue")]

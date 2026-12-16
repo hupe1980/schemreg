@@ -17,10 +17,11 @@ use bytes::Bytes;
 use prost_reflect::DescriptorPool;
 use prost_reflect::prost_types::Timestamp;
 use schemreg::{
-    AvroSchemaDecoder, AvroSchemaEncoder, ConfluentSchemaEncoder, EncodeTarget, HeaderFramed,
-    JsonSchemaDecoder, JsonSchemaEncoder, ProtobufSchemaDecoder, ProtobufSchemaEncoder, Result,
-    Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaRegError, SchemaRegistryClient,
-    SchemaType, SchemaVersion, SubjectNameStrategy, WireRecord, encode_wire_format,
+    AvroSchemaDecoder, AvroSchemaEncoder, ConfluentSchemaEncoder, EncodeTarget, JsonSchemaDecoder,
+    JsonSchemaEncoder, ProtobufSchemaDecoder, ProtobufSchemaEncoder, Result, Schema, SchemaGuid,
+    SchemaId, SchemaIdPlacement, SchemaKey, SchemaReference, SchemaRegError, SchemaRegistryClient,
+    SchemaType, SchemaVersion, SubjectNameStrategy, WireRecord, encode_schema_id_header,
+    encode_wire_format,
 };
 use serde_json::json;
 
@@ -97,6 +98,8 @@ fn order() -> AvroValue {
     ])
 }
 
+type Headers = Vec<(String, Bytes)>;
+
 fn assert_not_cached(err: &SchemaRegError, names: &str) {
     assert!(err.is_not_cached(), "{err}");
     assert!(!err.is_retryable(), "{err}");
@@ -123,7 +126,9 @@ async fn encoder_avro_cold_then_prepared_then_invalidated() {
     let target = EncodeTarget::Value;
 
     // Cold: typed, permanent, and no registry call.
-    let err = encoder.try_encode(order(), "orders", target).unwrap_err();
+    let err = encoder
+        .try_encode_value(order(), "orders", target, ())
+        .unwrap_err();
     assert_cold_subject(&err, "orders-value");
     assert_eq!(
         registry.calls(),
@@ -137,22 +142,39 @@ async fn encoder_avro_cold_then_prepared_then_invalidated() {
         SchemaKey::Id(SchemaId::new(ID))
     );
     let calls = registry.calls();
-    let sync = encoder.try_encode(order(), "orders", target).unwrap();
+    let sync = encoder
+        .try_encode_value(order(), "orders", target, ())
+        .unwrap();
     assert_eq!(registry.calls(), calls);
     assert_eq!(
         sync,
-        encoder.encode(order(), "orders", target).await.unwrap()
-    );
-    let header = encoder
-        .try_encode_with_header(order(), "orders", target)
-        .unwrap();
-    assert_eq!(
-        header,
         encoder
-            .encode_with_header(order(), "orders", target)
+            .encode_value(order(), "orders", target, ())
             .await
             .unwrap()
     );
+
+    // Header placement: the sync path writes the same header and payload.
+    let header_encoder = AvroSchemaEncoder::builder()
+        .registry(Arc::clone(&registry))
+        .schema(AVRO_ORDER)
+        .placement(SchemaIdPlacement::Header)
+        .build()
+        .unwrap();
+    header_encoder.prepare("orders", target).await.unwrap();
+    let mut sync_headers = Headers::new();
+    let sync_payload = header_encoder
+        .try_encode_value(order(), "orders", target, &mut sync_headers)
+        .unwrap();
+    let mut async_headers = Headers::new();
+    let async_payload = header_encoder
+        .encode_value(order(), "orders", target, &mut async_headers)
+        .await
+        .unwrap();
+    assert_eq!(sync_payload, async_payload);
+    assert_eq!(sync_headers, async_headers);
+    assert_eq!(sync_headers.len(), 1);
+    assert_eq!(sync_headers[0].0, "__value_schema_id");
 
     #[derive(serde::Serialize)]
     struct Order {
@@ -164,7 +186,7 @@ async fn encoder_avro_cold_then_prepared_then_invalidated() {
         quantity: 3,
     };
     assert_eq!(
-        encoder.try_encode_ser(&typed, "orders", target).unwrap(),
+        encoder.try_encode(&typed, "orders", target, ()).unwrap(),
         sync
     );
 
@@ -172,7 +194,7 @@ async fn encoder_avro_cold_then_prepared_then_invalidated() {
     encoder.invalidate_subject("orders-value");
     assert!(
         encoder
-            .try_encode(order(), "orders", target)
+            .try_encode_value(order(), "orders", target, ())
             .unwrap_err()
             .is_not_cached()
     );
@@ -189,7 +211,7 @@ fn encoder_strategy_errors_are_not_reported_as_not_cached() {
         .build()
         .unwrap();
     let err = encoder
-        .try_encode(&json!({"id": "o-1"}), "orders", EncodeTarget::Value)
+        .try_encode(&json!({"id": "o-1"}), "orders", EncodeTarget::Value, ())
         .unwrap_err();
     assert!(err.is_config_error(), "{err}");
     assert_eq!(err.missing_subject(), None);
@@ -208,34 +230,43 @@ async fn encoder_json_cold_then_prepared() {
     let target = EncodeTarget::Key;
 
     assert_cold_subject(
-        &encoder.try_encode(&value, "orders", target).unwrap_err(),
+        &encoder
+            .try_encode(&value, "orders", target, ())
+            .unwrap_err(),
         "orders-key",
     );
     assert_eq!(registry.calls(), 0);
 
     encoder.prepare("orders", target).await.unwrap();
-    let sync = encoder.try_encode(&value, "orders", target).unwrap();
+    let sync = encoder.try_encode(&value, "orders", target, ()).unwrap();
     assert_eq!(
         sync,
-        encoder.encode(&value, "orders", target).await.unwrap()
+        encoder.encode(&value, "orders", target, ()).await.unwrap()
     );
-    assert_eq!(
-        encoder.try_encode_ser(&value, "orders", target).unwrap(),
-        sync
-    );
-    assert_eq!(
-        encoder
-            .try_encode_with_header(&value, "orders", target)
-            .unwrap(),
-        encoder
-            .encode_with_header(&value, "orders", target)
-            .await
-            .unwrap()
-    );
+
+    let header_encoder = JsonSchemaEncoder::builder()
+        .registry(Arc::clone(&registry))
+        .schema(JSON_ORDER)
+        .placement(SchemaIdPlacement::Header)
+        .build()
+        .unwrap();
+    header_encoder.prepare("orders", target).await.unwrap();
+    let mut sync_headers = Headers::new();
+    let sync_payload = header_encoder
+        .try_encode(&value, "orders", target, &mut sync_headers)
+        .unwrap();
+    let mut async_headers = Headers::new();
+    let async_payload = header_encoder
+        .encode(&value, "orders", target, &mut async_headers)
+        .await
+        .unwrap();
+    assert_eq!(sync_payload, async_payload);
+    assert_eq!(sync_headers, async_headers);
+    assert_eq!(sync_headers[0].0, "__key_schema_id");
     // Validation still runs on the synchronous path.
     assert!(
         encoder
-            .try_encode(&json!({"id": 1}), "orders", target)
+            .try_encode(&json!({"id": 1}), "orders", target, ())
             .unwrap_err()
             .is_wire_format_error()
     );
@@ -244,16 +275,20 @@ async fn encoder_json_cold_then_prepared() {
 #[tokio::test]
 async fn encoder_protobuf_cold_then_prepared() {
     let registry = Counting::new(SchemaType::Protobuf, PROTO);
-    let encoder = ProtobufSchemaEncoder::builder()
-        .registry(Arc::clone(&registry))
-        .schema(PROTO)
-        .descriptor(
-            DescriptorPool::global()
-                .get_message_by_name("google.protobuf.Timestamp")
-                .unwrap(),
-        )
-        .build()
-        .unwrap();
+    let build = |placement| {
+        ProtobufSchemaEncoder::builder()
+            .registry(Arc::clone(&registry))
+            .schema(PROTO)
+            .descriptor(
+                DescriptorPool::global()
+                    .get_message_by_name("google.protobuf.Timestamp")
+                    .unwrap(),
+            )
+            .placement(placement)
+            .build()
+            .unwrap()
+    };
+    let encoder = build(SchemaIdPlacement::Prefix);
     let ts = Timestamp {
         seconds: 5,
         nanos: 0,
@@ -261,20 +296,31 @@ async fn encoder_protobuf_cold_then_prepared() {
     let target = EncodeTarget::Value;
 
     assert_cold_subject(
-        &encoder.try_encode(&ts, "ts", target).unwrap_err(),
+        &encoder.try_encode(&ts, "ts", target, ()).unwrap_err(),
         "ts-value",
     );
     assert_eq!(registry.calls(), 0);
 
     encoder.prepare("ts", target).await.unwrap();
     assert_eq!(
-        encoder.try_encode(&ts, "ts", target).unwrap(),
-        encoder.encode(&ts, "ts", target).await.unwrap()
+        encoder.try_encode(&ts, "ts", target, ()).unwrap(),
+        encoder.encode(&ts, "ts", target, ()).await.unwrap()
     );
-    assert_eq!(
-        encoder.try_encode_with_header(&ts, "ts", target).unwrap(),
-        encoder.encode_with_header(&ts, "ts", target).await.unwrap()
-    );
+
+    let header_encoder = build(SchemaIdPlacement::Header);
+    header_encoder.prepare("ts", target).await.unwrap();
+    let mut sync_headers = Headers::new();
+    let sync_payload = header_encoder
+        .try_encode(&ts, "ts", target, &mut sync_headers)
+        .unwrap();
+    let mut async_headers = Headers::new();
+    let async_payload = header_encoder
+        .encode(&ts, "ts", target, &mut async_headers)
+        .await
+        .unwrap();
+    assert_eq!(sync_payload, async_payload);
+    assert_eq!(sync_headers, async_headers);
+    assert_eq!(sync_headers[0].0, "__value_schema_id");
 }
 
 #[tokio::test]
@@ -290,32 +336,50 @@ async fn encoder_confluent_cold_then_prepared() {
 
     assert_cold_subject(
         &encoder
-            .try_encode(&payload, "orders", None, target)
+            .try_encode(payload.clone(), "orders", target, ())
             .unwrap_err(),
         "orders-value",
     );
     assert_eq!(registry.calls(), 0);
 
-    encoder.prepare("orders", None, target).await.unwrap();
+    encoder.prepare("orders", target).await.unwrap();
     let sync = encoder
-        .try_encode(&payload, "orders", None, target)
+        .try_encode(payload.clone(), "orders", target, ())
         .unwrap();
     assert_eq!(sync, encode_wire_format(SchemaId::new(ID), &payload));
     assert_eq!(
         sync,
         encoder
-            .encode(payload.clone(), "orders", None, target)
+            .encode(payload.clone(), "orders", target, ())
             .await
             .unwrap()
     );
+
+    let header_encoder = ConfluentSchemaEncoder::builder()
+        .registry(Arc::clone(&registry))
+        .schema(AVRO_ORDER, SchemaType::Avro)
+        .placement(SchemaIdPlacement::Header)
+        .build()
+        .unwrap();
+    header_encoder.prepare("orders", target).await.unwrap();
+    let mut sync_headers = Headers::new();
+    let sync_payload = header_encoder
+        .try_encode(payload.clone(), "orders", target, &mut sync_headers)
+        .unwrap();
+    let mut async_headers = Headers::new();
+    let async_payload = header_encoder
+        .encode(payload.clone(), "orders", target, &mut async_headers)
+        .await
+        .unwrap();
+    assert_eq!(sync_payload, payload);
+    assert_eq!(sync_payload, async_payload);
+    assert_eq!(sync_headers, async_headers);
     assert_eq!(
-        encoder
-            .try_encode_with_header(payload.clone(), "orders", None, target)
-            .unwrap(),
-        encoder
-            .encode_with_header(payload, "orders", None, target)
-            .await
-            .unwrap()
+        sync_headers,
+        vec![(
+            "__value_schema_id".to_owned(),
+            encode_schema_id_header(SchemaId::new(ID), None)
+        )]
     );
 }
 
@@ -327,14 +391,10 @@ async fn cold_header_supplies_the_writer_key_for_one_background_fetch() {
     for key in [SchemaKey::from(ID), SchemaKey::Guid(guid)] {
         let registry = Counting::new(SchemaType::Avro, r#""string""#);
         let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
-        let record = WireRecord::from(HeaderFramed::new(
-            EncodeTarget::Value,
-            key,
-            None,
-            Bytes::from_static(b"\x04ok"),
-        ));
+        let record = WireRecord::new(Bytes::from_static(b"\x04ok"))
+            .with_schema_id_header(encode_schema_id_header(key, None));
 
-        let err = decoder.try_decode_de::<String>(record.clone()).unwrap_err();
+        let err = decoder.try_decode::<String>(record.clone()).unwrap_err();
         assert_not_cached(&err, &key.to_string());
         assert_eq!(err.missing_subject(), None);
         let missing = err.missing_schema_key().unwrap();
@@ -343,7 +403,7 @@ async fn cold_header_supplies_the_writer_key_for_one_background_fetch() {
 
         decoder.prepare(missing).await.unwrap();
         assert_eq!(registry.calls(), 1);
-        assert_eq!(decoder.try_decode_de::<String>(record).unwrap(), "ok");
+        assert_eq!(decoder.try_decode::<String>(record).unwrap(), "ok");
         assert_eq!(registry.calls(), 1);
     }
 }
@@ -356,13 +416,13 @@ async fn decoder_avro_cold_then_warm_then_cleared() {
         .schema(AVRO_ORDER)
         .build()
         .unwrap()
-        .encode(order(), "orders", EncodeTarget::Value)
+        .encode_value(order(), "orders", EncodeTarget::Value, ())
         .await
         .unwrap();
 
     let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
     let before = registry.calls();
-    let err = decoder.try_decode(framed.clone()).unwrap_err();
+    let err = decoder.try_decode_value(framed.clone()).unwrap_err();
     assert_not_cached(&err, "7");
     assert_eq!(
         registry.calls(),
@@ -371,9 +431,9 @@ async fn decoder_avro_cold_then_warm_then_cleared() {
     );
 
     // One async decode warms the cache; the sync path then answers alone.
-    let value = decoder.decode(framed.clone()).await.unwrap();
+    let value = decoder.decode_value(framed.clone()).await.unwrap();
     let calls = registry.calls();
-    assert_eq!(decoder.try_decode(framed.clone()).unwrap(), value);
+    assert_eq!(decoder.try_decode_value(framed.clone()).unwrap(), value);
     assert_eq!(registry.calls(), calls);
 
     #[derive(serde::Deserialize, PartialEq, Debug)]
@@ -381,7 +441,7 @@ async fn decoder_avro_cold_then_warm_then_cleared() {
         id: String,
         quantity: i32,
     }
-    let typed: Order = decoder.try_decode_de(framed.clone()).unwrap();
+    let typed: Order = decoder.try_decode(framed.clone()).unwrap();
     assert_eq!(
         typed,
         Order {
@@ -393,12 +453,12 @@ async fn decoder_avro_cold_then_warm_then_cleared() {
     decoder.clear_cache();
     assert!(
         decoder
-            .try_decode(framed.clone())
+            .try_decode_value(framed.clone())
             .unwrap_err()
             .is_not_cached()
     );
     decoder.prepare(SchemaId::new(ID)).await.unwrap();
-    assert_eq!(decoder.try_decode(framed).unwrap(), value);
+    assert_eq!(decoder.try_decode_value(framed).unwrap(), value);
 }
 
 /// The error a cold decode reports names the identifier, never record content.
@@ -407,10 +467,15 @@ fn decoder_not_cached_message_carries_no_payload() {
     const MARKER: &str = "s3cr3t-payload-marker";
     let framed = encode_wire_format(SchemaId::new(ID), format!("\"{MARKER}\"").as_bytes());
     let avro = AvroSchemaDecoder::new(Counting::new(SchemaType::Avro, AVRO_ORDER));
-    let json = JsonSchemaDecoder::with_validation(Counting::new(SchemaType::Json, JSON_ORDER));
+    let json = JsonSchemaDecoder::builder()
+        .registry(Counting::new(SchemaType::Json, JSON_ORDER))
+        .validate(true)
+        .build()
+        .unwrap();
     for err in [
-        avro.try_decode(framed.clone()).unwrap_err(),
-        json.try_decode(framed.clone()).unwrap_err(),
+        avro.try_decode_value(framed.clone()).unwrap_err(),
+        json.try_decode::<serde_json::Value>(framed.clone())
+            .unwrap_err(),
     ] {
         assert!(err.is_not_cached(), "{err}");
         assert_eq!(err.missing_schema_key(), Some(SchemaKey::from(ID)));
@@ -423,7 +488,7 @@ fn malformed_header_never_suggests_preparing_the_payload_prefix() {
     let registry = Counting::new(SchemaType::Avro, AVRO_ORDER);
     let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
     let record = WireRecord::new(encode_wire_format(ID, b"")).with_schema_id_header(Bytes::new());
-    let err = decoder.try_decode(record).unwrap_err();
+    let err = decoder.try_decode_value(record).unwrap_err();
     assert!(err.is_wire_format_error());
     assert!(!err.is_not_cached());
     assert_eq!(err.missing_schema_key(), None);
@@ -436,13 +501,16 @@ async fn decoder_prepare_with_an_unknown_key_reports_the_registry_error() {
     let registry = Counting::new(SchemaType::Avro, AVRO_ORDER);
     let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
     let framed = encode_wire_format(999u32, b"");
-    let cold = decoder.try_decode(framed.clone()).unwrap_err();
+    let cold = decoder.try_decode_value(framed.clone()).unwrap_err();
     let key = cold.missing_schema_key().unwrap();
     let err = decoder.prepare(key).await.unwrap_err();
     assert!(err.is_not_found(), "{err}");
     assert_eq!(err.missing_schema_key(), None);
     assert_eq!(
-        decoder.try_decode(framed).unwrap_err().missing_schema_key(),
+        decoder
+            .try_decode_value(framed)
+            .unwrap_err()
+            .missing_schema_key(),
         Some(key)
     );
     assert_eq!(registry.calls(), 1);
@@ -456,28 +524,39 @@ async fn decoder_json_validating_and_not() {
     // Without validation no schema is ever needed: never cold.
     let plain = JsonSchemaDecoder::new(Arc::clone(&registry));
     assert_eq!(
-        plain.try_decode(framed.clone()).unwrap(),
+        plain
+            .try_decode::<serde_json::Value>(framed.clone())
+            .unwrap(),
         json!({"id": "o-1"})
     );
     assert_eq!(registry.calls(), 0);
 
-    let validating = JsonSchemaDecoder::with_validation(Arc::clone(&registry));
+    let validating = JsonSchemaDecoder::builder()
+        .registry(Arc::clone(&registry))
+        .validate(true)
+        .build()
+        .unwrap();
     assert!(
         validating
-            .try_decode(framed.clone())
+            .try_decode::<serde_json::Value>(framed.clone())
             .unwrap_err()
             .is_not_cached()
     );
     assert_eq!(registry.calls(), 0);
     validating.prepare(SchemaId::new(ID)).await.unwrap();
     assert_eq!(
-        validating.try_decode(framed.clone()).unwrap(),
-        validating.decode(framed).await.unwrap()
+        validating
+            .try_decode::<serde_json::Value>(framed.clone())
+            .unwrap(),
+        validating
+            .decode::<serde_json::Value>(framed)
+            .await
+            .unwrap()
     );
     let invalid = encode_wire_format(SchemaId::new(ID), br#"{"id":1}"#);
     assert!(
         validating
-            .try_decode(invalid)
+            .try_decode::<serde_json::Value>(invalid)
             .unwrap_err()
             .is_wire_format_error()
     );
@@ -511,12 +590,109 @@ async fn decoders_refuse_a_writer_schema_of_another_type() {
     let framed = encode_wire_format(SchemaId::new(ID), b"\"hello\"");
 
     let avro = AvroSchemaDecoder::new(Counting::new(SchemaType::Json, r#"{"type":"string"}"#));
-    let err = avro.decode(framed.clone()).await.unwrap_err();
+    let err = avro.decode_value(framed.clone()).await.unwrap_err();
     assert!(err.is_wire_format_error(), "{err}");
     assert!(err.to_string().contains("JSON"), "{err}");
 
-    let json = JsonSchemaDecoder::with_validation(Counting::new(SchemaType::Avro, r#""string""#));
-    let err = json.decode(framed).await.unwrap_err();
+    let json = JsonSchemaDecoder::builder()
+        .registry(Counting::new(SchemaType::Avro, r#""string""#))
+        .validate(true)
+        .build()
+        .unwrap();
+    let err = json.decode::<serde_json::Value>(framed).await.unwrap_err();
     assert!(err.is_wire_format_error(), "{err}");
     assert!(err.to_string().contains("AVRO"), "{err}");
+}
+
+/// A registry whose registrations wait for a signal, so a test can act while
+/// a fill is in flight.
+#[cfg(feature = "testing")]
+struct Gated {
+    inner: schemreg::testing::InMemoryRegistry,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+impl SchemaRegistryClient for Gated {
+    async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
+        self.inner.get_schema_by_id(id).await
+    }
+    async fn get_latest_schema(&self, s: &str) -> Result<Arc<Schema>> {
+        self.inner.get_latest_schema(s).await
+    }
+    async fn get_schema_by_version(&self, s: &str, v: SchemaVersion) -> Result<Arc<Schema>> {
+        self.inner.get_schema_by_version(s, v).await
+    }
+    async fn register_schema(
+        &self,
+        s: &str,
+        schema: &str,
+        t: SchemaType,
+        r: &[SchemaReference],
+    ) -> Result<SchemaId> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.register_schema(s, schema, t, r).await
+    }
+}
+
+/// FR-002: an invalidation that lands while a subject is being resolved wins —
+/// the late fill is handed to its caller but never cached — and a warm entry
+/// serves synchronous encodes with zero registry requests.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_fill_overtaken_by_invalidation_is_not_cached() {
+    let registry = Arc::new(Gated {
+        inner: schemreg::testing::InMemoryRegistry::new(),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let encoder = Arc::new(
+        AvroSchemaEncoder::builder()
+            .registry(Arc::clone(&registry))
+            .schema(AVRO_ORDER)
+            .build()
+            .unwrap(),
+    );
+    let side = EncodeTarget::Value;
+
+    let fill = tokio::spawn({
+        let encoder = Arc::clone(&encoder);
+        async move { encoder.prepare("orders", side).await }
+    });
+    registry.entered.notified().await;
+    encoder.invalidate_subject("orders-value");
+    registry.release.notify_one();
+    assert!(
+        fill.await.unwrap().is_ok(),
+        "the caller still gets its answer"
+    );
+    assert_eq!(
+        encoder.cached_schema_key("orders-value"),
+        None,
+        "but it is not cached"
+    );
+    assert!(
+        encoder
+            .try_encode_value(order(), "orders", side, ())
+            .unwrap_err()
+            .is_not_cached()
+    );
+
+    // Warm the entry for real, then count requests across 1 000 encodes.
+    let warm = tokio::spawn({
+        let encoder = Arc::clone(&encoder);
+        async move { encoder.prepare("orders", side).await }
+    });
+    registry.entered.notified().await;
+    registry.release.notify_one();
+    warm.await.unwrap().unwrap();
+    let before = registry.inner.counters().total_attempts();
+    for _ in 0..1_000 {
+        encoder
+            .try_encode_value(order(), "orders", side, ())
+            .unwrap();
+    }
+    assert_eq!(registry.inner.counters().total_attempts(), before);
 }

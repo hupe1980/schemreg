@@ -26,6 +26,7 @@ Everything is opt-in; the default feature set pulls in no transport stack at all
 | `avro` | 🪶 Avro encode / decode, with transitive schema-reference resolution and reader-schema evolution |
 | `json` | 📋 JSON Schema validate / serialise, with cross-subject `$ref` resolution |
 | `protobuf` | 🧬 Protobuf encode / decode, with descriptor-derived message-index paths |
+| `testing` | 🧪 `testing::InMemoryRegistry` for your own tests: Confluent semantics, failure injection, call counters |
 
 The codecs are independent of the transport features — pair the Avro codec with
 an Apicurio client, or use the Glue framing with no AWS SDK at all.
@@ -94,7 +95,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let side = EncodeTarget::Value;
     encoder.prepare("orders", side).await?;
-    let bytes = encoder.try_encode_ser(&"ready", "orders", side)?;
+    // `()`: a record without headers. Pass the record's header list
+    // instead, and the encoder keeps its schema-id header consistent.
+    let bytes = encoder.try_encode(&"ready", "orders", side, ())?;
     println!("Encoded {} bytes", bytes.len());
     Ok(())
 }
@@ -132,7 +135,7 @@ assert_eq!(key.as_id(), None);   // a GUID frame names no numeric ID
 
 ## 🎛️ Producer configuration
 
-Two builder settings decide what a producer does before it writes a byte, on
+Three builder settings decide what a producer does before it writes a byte, on
 every encoder.
 
 | `SchemaResolution` | Registry permission | Use it when |
@@ -140,6 +143,7 @@ every encoder.
 | `AutoRegister` *(default)* | `Subject:Write` | the application owns its schemas |
 | `LookupOnly` | `Subject:Read` | **CI owns the schemas** |
 | `UseLatestVersion` | `Subject:Read` | schemas evolve centrally and producers follow |
+| `UseLatestWithMetadata` | `Subject:Read` | producers stay on one major version (`.latest_metadata("major", "2")`) |
 
 | `Framing` | Prefix | Requires |
 |---|---|---|
@@ -151,9 +155,16 @@ Validated JSON must satisfy both contracts. Protobuf requires identical
 source text and no registry references. For independently managed Protobuf
 schemas, prefer exact lookup. Opaque bytes stay the caller's responsibility.
 
-Placement is a per-call choice: `encode` puts the prefix in front of the payload,
-`encode_with_header` returns it as a Kafka header value with the payload left
-unframed.
+| `SchemaIdPlacement` | Identifier travels in | Requires |
+|---|---|---|
+| `Prefix` *(default)* | the payload prefix | any consumer |
+| `Header` | `__value_schema_id` / `__key_schema_id`; payload unframed | Confluent Platform 8+ consumers |
+
+Every encoder takes the record's headers as its last argument and owns the
+schema-id header of its side: header placement replaces it, prefix placement
+removes it. A pipeline that forwards an inbound record's headers can never
+ship a stale `__value_schema_id` — which a header-first consumer would
+otherwise use to decode the new bytes under the old schema.
 
 → [Producer configuration](https://hupe1980.github.io/schemreg/docs/producers/)
 
@@ -202,16 +213,20 @@ That flag controls creation of a missing schema.
 
 ## 🔗 Using it with a Kafka client
 
-Your Kafka client sends and receives bytes. To decode a record, pass the
-matching key or value and its headers to `WireRecord::from_headers`.
-Handle a null value as a tombstone before decoding.
+Your Kafka client sends and receives bytes and headers. Hand the encoder the
+outgoing record's header list; to decode, pass the matching key or value and
+its headers to `WireRecord::from_headers`. Handle a null value as a tombstone
+before decoding.
 
 Inside a synchronous serializer hook, resolve the subject once at startup and
 frame with the cache-only `try_` methods — no registry round-trip per record:
 
 ```rust,ignore
-encoder.prepare("orders", EncodeTarget::Value).await?;             // startup
-let framed = encoder.try_encode_ser(&"ready", "orders", EncodeTarget::Value)?; // in the hook
+encoder.prepare("orders", EncodeTarget::Value).await?;                        // startup
+let bytes = encoder.try_encode(&order, "orders", EncodeTarget::Value, headers)?; // in the hook
+
+let record = WireRecord::from_headers(EncodeTarget::Value, value, &headers);   // consumer
+let order: Order = decoder.try_decode(record)?;
 ```
 
 On a cold decode, get the ID or GUID with `err.missing_schema_key()`. Call
@@ -219,6 +234,39 @@ On a cold decode, get the ID or GUID with `err.missing_schema_key()`. Call
 after success. For a cold encoder, `err.missing_subject()` names the subject.
 
 → [Kafka integration — producing, consuming, header framing, error mapping](https://hupe1980.github.io/schemreg/docs/kafka-integration/)
+
+## 🛡️ Data contracts
+
+schemreg reads Confluent data-contract metadata and rules but does not execute
+rules. A producer or consumer whose schema carries rules that would apply
+fails with `is_rule_refused()` instead of skipping an encryption or validation
+step every other client performs. Migration rules and disabled rules never
+refuse. Opt out per codec with `.rule_policy(RulePolicy::Ignore)`.
+
+→ [Data contracts](https://hupe1980.github.io/schemreg/docs/data-contracts/)
+
+## 🧪 Testing and observability
+
+Enable `testing` in your dev-dependencies to run producers and consumers
+offline against the same encoders and decoders, and to prove a producer never
+writes:
+
+```rust,ignore
+let registry = InMemoryRegistry::builder()
+    .schema("orders-value", ORDER_SCHEMA, SchemaType::Avro)
+    .read_only(true)
+    .build();
+registry.fail_next(FailureClass::Throttled, None);   // rehearse a 429
+// … run the code under test …
+assert_eq!(registry.counters().writes(), 0);
+```
+
+Every cache reports `stats()` (hits, misses, coalesced fills, evictions) for
+your metrics library. Cache fills and registry requests emit `tracing` spans;
+cache hits emit nothing.
+
+→ [Test registry](https://hupe1980.github.io/schemreg/docs/test-registry/) ·
+[Observability](https://hupe1980.github.io/schemreg/docs/observability/)
 
 ## 📖 Examples
 
@@ -234,7 +282,7 @@ of them are executed in CI.
 | [`protobuf_roundtrip`](examples/protobuf_roundtrip.rs) | 🧬 Descriptor-derived paths and wrong-type rejection |
 | [`avro_roundtrip`](examples/avro_roundtrip.rs) | 🪶 Avro encode → framing → decode, plus serde |
 | [`first_record`](examples/first_record.rs) | Offline Avro, prefix and header output, cache recovery |
-| [`krafka`](examples/krafka/src/main.rs) | 🔌 A krafka `Serializer` over `prepare` + `try_encode_ser` |
+| [`krafka`](examples/krafka/src/main.rs) | 🔌 A krafka `Serializer` over `prepare` + `try_encode`, writing into krafka's own headers |
 | [`avro_references`](examples/avro_references.rs) | 🔗 Cross-subject references on the writer *and* reader side |
 | [`json_roundtrip`](examples/json_roundtrip.rs) | 📋 JSON Schema validation on encode and decode |
 | [`glue_roundtrip`](examples/glue_roundtrip.rs) | ☁️ Glue framing, with and without ZLIB |

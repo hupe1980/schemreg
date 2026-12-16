@@ -6,15 +6,13 @@
 //! raw payload bytes along with schema metadata.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::error::{Result, SchemaRegError};
-use crate::traits::{DynSchemaRegistryClient, PayloadDecoder};
-use crate::types::{EncodeTarget, Schema, SchemaType};
+use crate::traits::DynSchemaRegistryClient;
+use crate::types::{Schema, SchemaType};
 use crate::wire::{SchemaIdPlacement, WireRecord, detect_wire_format, locate};
 
 use crate::glue::{DynGlueSchemaRegistryClient, GlueDataFormat, GlueSchema};
@@ -301,26 +299,6 @@ impl fmt::Debug for WireFormatDecoder {
         s.field("confluent", &self.confluent.is_some());
         s.field("glue", &self.glue.is_some());
         s.finish()
-    }
-}
-
-/// `WireFormatDecoder` is the object-safe framing stripper: it satisfies
-/// [`PayloadDecoder`] by returning the header-stripped payload bytes.
-///
-/// `topic` and `target` are ignored: the record names its own schema, in its
-/// framing or its schema-id header, so no subject name is derived.
-impl PayloadDecoder for WireFormatDecoder {
-    fn decode(
-        &self,
-        record: WireRecord,
-        _topic: &str,
-        _target: EncodeTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
-        Box::pin(async move {
-            WireFormatDecoder::decode(self, record)
-                .await
-                .map(|m| m.payload)
-        })
     }
 }
 

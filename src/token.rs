@@ -76,7 +76,7 @@ impl TokenProvider {
     {
         Self {
             fetch: Box::new(move || Box::pin(fetch())),
-            cache: InMemoryCache::new(Some(1), |_| TokenError::transient().into()),
+            cache: InMemoryCache::new(Some(1), |_| TokenError::transient().into()).named("token"),
             timeout: Duration::from_secs(10),
             cluster: None,
             pool: None,

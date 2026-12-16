@@ -621,68 +621,178 @@ pub fn decode_schema_id_header(value: &[u8]) -> Result<(SchemaKey, Option<Vec<u3
     Ok((key, Some(indexes)))
 }
 
-// ── Header-framed record ──────────────────────────────────────────────────
+// ── Record headers ────────────────────────────────────────────────────────
 
-/// A record whose schema identifier travels in a Kafka header rather than in
-/// the payload.
+/// A Kafka record's header list, as the codecs see it.
 ///
-/// Returned by the codecs' `encode_with_header` methods. Write
-/// [`payload`](Self::payload) as the record's key or value **and**
-/// [`header_name`](Self::header_name) / [`header_value`](Self::header_value) as
-/// a record header — the payload carries no prefix, so a consumer that never
-/// sees the header cannot recover the schema.
+/// Every encoder takes the outbound record's headers and keeps the schema-id
+/// header of its side consistent with the bytes it returns:
 ///
-/// # Example
+/// - with [`SchemaIdPlacement::Header`] it replaces every `__key_schema_id` /
+///   `__value_schema_id` header of that side with the one it writes;
+/// - with [`SchemaIdPlacement::Prefix`] it removes them, so a header copied
+///   from an inbound record cannot outrank the prefix — decoding is
+///   header-first, and a stale header would decode the bytes under the wrong
+///   schema.
+///
+/// The other side's header and every unrelated header are left alone, and the
+/// headers are touched only once encoding has succeeded.
+/// [`WireRecord::from_headers`] reads the same type on the consumer side.
+///
+/// Implemented for the header lists Kafka clients use —
+/// `Vec<(String, Option<Bytes>)>` (krafka's `Headers`), `Vec<(String, Bytes)>`,
+/// `Vec<(String, Vec<u8>)>` — for `&mut` of any implementation, and for `()`,
+/// which stands for "this record has no headers": fine with prefix placement,
+/// an error with header placement, which would have nowhere to put the
+/// identifier. Another client's header type needs three short methods. The
+/// names are prefixed so they never collide with `Vec`'s own `remove`/`insert`.
 ///
 /// ```rust
-/// use schemreg::{EncodeTarget, HeaderFramed, SchemaGuid, decode_schema_id_header};
+/// use bytes::Bytes;
+/// use schemreg::RecordHeaders;
 ///
-/// # let guid: SchemaGuid = "550e8400-e29b-41d4-a716-446655440000".parse()?;
-/// # let framed = HeaderFramed::new(EncodeTarget::Value, guid, None, bytes::Bytes::from_static(b"raw"));
-/// // producer.send(record.header(framed.header_name, &framed.header_value)
-/// //                     .payload(&framed.payload));
-/// assert_eq!(framed.header_name, "__value_schema_id");
-/// let (key, _) = decode_schema_id_header(&framed.header_value)?;
-/// assert_eq!(key.as_guid(), Some(guid));
-/// # Ok::<(), schemreg::SchemaRegError>(())
+/// let mut headers: Vec<(String, Bytes)> = vec![
+///     ("trace-id".into(), Bytes::from_static(b"abc")),
+///     ("__value_schema_id".into(), Bytes::from_static(&[0, 0, 0, 0, 7])),
+/// ];
+/// headers.remove_header("__value_schema_id");
+/// assert_eq!(headers.header("__value_schema_id"), None);
+/// assert_eq!(headers.header("trace-id"), Some(&b"abc"[..]));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeaderFramed {
-    /// `__key_schema_id` or `__value_schema_id`, per the target.
-    pub header_name: &'static str,
-    /// The header value: magic byte, identifier, and — for Protobuf — the
-    /// message-index array. Byte-for-byte the prefix the payload would
-    /// otherwise carry.
-    pub header_value: Bytes,
-    /// The serialized payload, with **no** wire prefix.
-    pub payload: Bytes,
+pub trait RecordHeaders {
+    /// Remove every header named `name`.
+    fn remove_header(&mut self, name: &str);
+
+    /// Append a header.
+    fn push_header(&mut self, name: &'static str, value: Bytes);
+
+    /// The value of the **last** header named `name` — the occurrence
+    /// Confluent's deserializers honour when a header repeats.
+    fn header(&self, name: &str) -> Option<&[u8]>;
+
+    /// Whether [`push_header`](Self::push_header) keeps what it is given.
+    /// Only `()` answers `false`.
+    fn accepts_headers(&self) -> bool {
+        true
+    }
 }
 
-impl HeaderFramed {
-    /// Build a header-framed record from an identifier and an unframed payload.
-    ///
-    /// Pass `None` for `msg_indexes` for Avro and JSON Schema.
-    #[must_use]
-    pub fn new(
-        target: EncodeTarget,
-        schema: impl Into<SchemaKey>,
-        msg_indexes: Option<&[u32]>,
-        payload: Bytes,
-    ) -> Self {
-        Self {
-            header_name: schema_id_header_name(target),
-            header_value: encode_schema_id_header(schema, msg_indexes),
-            payload,
+macro_rules! vec_record_headers {
+    ($value:ty, |$v:ident| $wrap:expr, |$r:ident| $read:expr) => {
+        impl RecordHeaders for Vec<(String, $value)> {
+            fn remove_header(&mut self, name: &str) {
+                self.retain(|(n, _)| n != name);
+            }
+            fn push_header(&mut self, name: &'static str, $v: Bytes) {
+                self.push((name.to_owned(), $wrap));
+            }
+            fn header(&self, name: &str) -> Option<&[u8]> {
+                self.iter()
+                    .rev()
+                    .find(|(n, _)| n == name)
+                    .and_then(|(_, $r)| $read)
+            }
         }
+    };
+}
+
+vec_record_headers!(Bytes, |v| v, |r| Some(&r[..]));
+vec_record_headers!(Option<Bytes>, |v| Some(v), |r| r.as_deref());
+vec_record_headers!(Vec<u8>, |v| v.to_vec(), |r| Some(&r[..]));
+
+impl RecordHeaders for () {
+    fn remove_header(&mut self, _: &str) {}
+    fn push_header(&mut self, _: &'static str, _: Bytes) {}
+    fn header(&self, _: &str) -> Option<&[u8]> {
+        None
     }
+    fn accepts_headers(&self) -> bool {
+        false
+    }
+}
+
+impl<H: RecordHeaders + ?Sized> RecordHeaders for &mut H {
+    fn remove_header(&mut self, name: &str) {
+        (**self).remove_header(name);
+    }
+    fn push_header(&mut self, name: &'static str, value: Bytes) {
+        (**self).push_header(name, value);
+    }
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        (**self).header(name)
+    }
+    fn accepts_headers(&self) -> bool {
+        (**self).accepts_headers()
+    }
+}
+
+/// Fail before any work when header placement has no header set to write to.
+#[cfg(any(
+    feature = "confluent",
+    feature = "avro",
+    feature = "json",
+    feature = "protobuf"
+))]
+pub(crate) fn check_headers(
+    placement: SchemaIdPlacement,
+    headers: &impl RecordHeaders,
+) -> Result<()> {
+    if placement == SchemaIdPlacement::Header && !headers.accepts_headers() {
+        return Err(SchemaRegError::config(
+            "header placement needs the record's header list to write the schema-id \
+             header into; `()` stands for a record without headers",
+        ));
+    }
+    Ok(())
+}
+
+/// Frame a serialized payload and bring `headers` in line with it — the one
+/// place every encoder writes its output.
+///
+/// Prefix placement returns the prefixed bytes and removes any schema-id header
+/// of `target`'s side; header placement returns the payload as is and replaces
+/// that side's schema-id header. The headers change only here, after
+/// serialization succeeded.
+#[cfg(any(
+    feature = "confluent",
+    feature = "avro",
+    feature = "json",
+    feature = "protobuf"
+))]
+pub(crate) fn frame_record<P>(
+    target: EncodeTarget,
+    placement: SchemaIdPlacement,
+    key: SchemaKey,
+    msg_indexes: Option<&[u32]>,
+    payload: P,
+    mut headers: impl RecordHeaders,
+) -> Result<Bytes>
+where
+    P: AsRef<[u8]> + Into<Bytes>,
+{
+    check_headers(placement, &headers)?;
+    let name = schema_id_header_name(target);
+    headers.remove_header(name);
+    Ok(match placement {
+        SchemaIdPlacement::Prefix => match msg_indexes {
+            Some(indexes) => encode_protobuf_wire_format(key, indexes, payload.as_ref()),
+            None => encode_wire_format(key, payload.as_ref()),
+        },
+        SchemaIdPlacement::Header => {
+            headers.push_header(name, encode_schema_id_header(key, msg_indexes));
+            payload.into()
+        }
+    })
 }
 
 // ── Decoder input ─────────────────────────────────────────────────────────
 
 /// Where a record carried its schema identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SchemaIdPlacement {
-    /// A wire prefix in front of the payload.
+    /// A wire prefix in front of the payload — the default, and what every
+    /// Confluent client reads.
+    #[default]
     Prefix,
     /// A `__key_schema_id` / `__value_schema_id` record header, with the
     /// payload unframed.
@@ -703,8 +813,11 @@ pub enum SchemaIdPlacement {
 /// use schemreg::{EncodeTarget, SchemaIdPlacement, WireRecord};
 ///
 /// // Straight from a Kafka record: its value and its header list.
-/// let headers = [("trace-id", &b"abc"[..]), ("__value_schema_id", &[0, 0, 0, 0, 7][..])];
-/// let record = WireRecord::from_headers(EncodeTarget::Value, Bytes::from_static(b"avro"), headers);
+/// let headers: Vec<(String, Option<Bytes>)> = vec![
+///     ("trace-id".into(), Some(Bytes::from_static(b"abc"))),
+///     ("__value_schema_id".into(), Some(Bytes::from_static(&[0, 0, 0, 0, 7]))),
+/// ];
+/// let record = WireRecord::from_headers(EncodeTarget::Value, Bytes::from_static(b"avro"), &headers);
 /// assert_eq!(record.placement(), SchemaIdPlacement::Header);
 ///
 /// // Prefix framing: the bytes alone.
@@ -733,30 +846,53 @@ impl WireRecord {
         self
     }
 
-    /// Build from a record's bytes and its full header list.
+    /// Build from a record's bytes and its header list.
     ///
     /// Picks `__value_schema_id` or `__key_schema_id` according to `target`
     /// and ignores every other header. When the header repeats, the **last**
     /// occurrence wins — the rule Confluent's Java and Python deserializers
-    /// apply.
-    pub fn from_headers<N, V>(
-        target: EncodeTarget,
-        payload: impl Into<Bytes>,
-        headers: impl IntoIterator<Item = (N, V)>,
-    ) -> Self
+    /// apply. For headers borrowed from the record, as rdkafka's are, use
+    /// [`from_header_iter`](Self::from_header_iter).
+    pub fn from_headers<H>(target: EncodeTarget, payload: impl Into<Bytes>, headers: &H) -> Self
     where
-        N: AsRef<[u8]>,
-        V: AsRef<[u8]>,
+        H: RecordHeaders + ?Sized,
     {
-        let wanted = schema_id_header_name(target).as_bytes();
-        let header = headers
-            .into_iter()
-            .filter(|(name, _)| name.as_ref() == wanted)
-            .last()
-            .map(|(_, value)| Bytes::copy_from_slice(value.as_ref()));
         Self {
             payload: payload.into(),
-            schema_id_header: header,
+            schema_id_header: headers
+                .header(schema_id_header_name(target))
+                .map(Bytes::copy_from_slice),
+        }
+    }
+
+    /// [`from_headers`](Self::from_headers) over borrowed `(name, value)`
+    /// pairs, for a client whose header type this crate cannot implement
+    /// [`RecordHeaders`] for. The last occurrence wins, as in `from_headers`;
+    /// if its value is null the record carries no header identifier.
+    ///
+    /// ```rust
+    /// use bytes::Bytes;
+    /// use schemreg::{EncodeTarget, SchemaIdPlacement, WireRecord};
+    ///
+    /// // rdkafka: msg.headers().into_iter().flat_map(|h| h.iter()).map(|h| (h.key, h.value))
+    /// let pairs = [("trace-id", Some(&b"abc"[..])), ("__value_schema_id", Some(&[0, 0, 0, 0, 7][..]))];
+    /// let record = WireRecord::from_header_iter(EncodeTarget::Value, Bytes::from_static(b"avro"), pairs);
+    /// assert_eq!(record.placement(), SchemaIdPlacement::Header);
+    /// ```
+    pub fn from_header_iter<'a>(
+        target: EncodeTarget,
+        payload: impl Into<Bytes>,
+        headers: impl IntoIterator<Item = (&'a str, Option<&'a [u8]>)>,
+    ) -> Self {
+        let name = schema_id_header_name(target);
+        Self {
+            payload: payload.into(),
+            schema_id_header: headers
+                .into_iter()
+                .filter(|(key, _)| *key == name)
+                .last()
+                .and_then(|(_, value)| value)
+                .map(Bytes::copy_from_slice),
         }
     }
 
@@ -801,12 +937,6 @@ impl From<Vec<u8>> for WireRecord {
 impl From<&'static [u8]> for WireRecord {
     fn from(payload: &'static [u8]) -> Self {
         Self::new(payload)
-    }
-}
-
-impl From<HeaderFramed> for WireRecord {
-    fn from(framed: HeaderFramed) -> Self {
-        Self::new(framed.payload).with_schema_id_header(framed.header_value)
     }
 }
 

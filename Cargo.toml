@@ -1,6 +1,6 @@
 [package]
 name        = "schemreg"
-version     = "0.11.0"
+version     = "0.12.0"
 edition     = "2024"
 rust-version = "1.94.1"
 authors     = ["hupe1980"]
@@ -34,6 +34,8 @@ avro             = ["dep:apache-avro", "serde-impls", "dep:serde_json"]
 glue             = ["dep:aws-sdk-glue", "dep:aws-config", "dep:flate2"]
 json             = ["dep:jsonschema", "serde-impls", "dep:serde_json"]
 protobuf         = ["dep:prost", "dep:prost-reflect"]
+# The in-memory `testing::InMemoryRegistry`, for your own tests.
+testing          = []
 apicurio         = [
     "serde-impls",
     "dep:serde_json",
@@ -86,7 +88,7 @@ base64       = { version = "0.23", optional = true }
 aws-config   = { version = "1", optional = true, default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-sdk-glue = { version = "1", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 flate2       = { version = "1", optional = true }
-jsonschema   = { version = "0.64", optional = true, default-features = false }
+jsonschema   = { version = "0.66", optional = true, default-features = false }
 
 # protobuf feature
 prost        = { version = "0.14", optional = true, default-features = false, features = ["std"] }

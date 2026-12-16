@@ -9,6 +9,7 @@ use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
+use tracing::Instrument;
 
 use crate::error::{Result, SchemaRegError};
 use crate::retry::RetryPolicy;
@@ -346,9 +347,36 @@ impl HttpClient {
             None => None,
         };
 
+        let span = tracing::debug_span!(
+            "schemreg.registry.request",
+            http.request.method = method,
+            schemreg.attempt = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
+            schemreg.outcome = tracing::field::Empty,
+        );
+        let result = self
+            .request_retrying(method, url, extra_headers, body, auth_header)
+            .instrument(span.clone())
+            .await;
+        if let Ok(resp) = &result {
+            span.record("http.response.status_code", resp.status);
+        }
+        span.record("schemreg.outcome", crate::stats::outcome(&result));
+        result
+    }
+
+    async fn request_retrying(
+        &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        auth_header: Option<&str>,
+    ) -> Result<HttpResponse> {
         let max_retries = self.retry_policy.max_retries_value();
         let mut attempt = 0u32;
         loop {
+            tracing::Span::current().record("schemreg.attempt", attempt + 1);
             match self
                 .request_once(method, url, extra_headers, body, auth_header)
                 .await
@@ -356,6 +384,7 @@ impl HttpClient {
                 Ok(resp) if is_retryable_status(resp.status) && attempt < max_retries => {
                     let delay = self.retry_policy.delay_for(attempt, resp.retry_after_ms);
                     tracing::warn!(
+                        name: "schemreg.retry",
                         status = resp.status,
                         attempt,
                         delay_ms = delay.as_millis() as u64,
@@ -370,6 +399,7 @@ impl HttpClient {
                 Err(e) if e.is_retryable() && attempt < max_retries => {
                     let delay = self.retry_policy.delay_for(attempt, None);
                     tracing::warn!(
+                        name: "schemreg.retry",
                         error = %e,
                         attempt,
                         delay_ms = delay.as_millis() as u64,
@@ -613,120 +643,12 @@ pub(crate) fn reject_embedded_credentials(url: &str) -> crate::error::Result<()>
     Ok(())
 }
 
-/// Upper bound on a subject name, applied before it is spliced into a URL.
-///
-/// Confluent Schema Registry itself caps subject names well below this; the
-/// limit exists so that a caller-controlled subject cannot be used to build a
-/// multi-megabyte request line.
-pub(crate) const MAX_SUBJECT_LEN: usize = 512;
-
-/// Validate a caller-supplied subject name before it is spliced into a URL path.
-///
-/// Rejects:
-/// - empty subjects (they would collapse a path segment and hit the wrong endpoint)
-/// - `.` and `..` path segments (traversal — see below)
-/// - subjects that *percent-decode* to a `.` or `..` segment (defence in depth)
-/// - subjects longer than [`MAX_SUBJECT_LEN`]
-///
-/// The percent-encoder intentionally preserves `.` so that dotted subjects such
-/// as `com.example.Order-value` round-trip unchanged. That means a bare `..`
-/// segment would survive URL encoding and could be collapsed by an intermediate
-/// proxy or by the registry's own router, turning
-/// `DELETE /subjects/..` into `DELETE /subjects`. Rejecting the segment outright
-/// is the only encoding-independent defence.
-///
-/// The decoded re-check covers a second class of target: this crate encodes
-/// `..%2fadmin` correctly, to the single literal segment `..%252fadmin`, but a
-/// proxy or gateway that decodes the path *twice* — a well-documented class of
-/// misconfiguration — would recover `../admin`. Screening the decoded form
-/// costs one allocation on a non-hot path and removes the crate from that
-/// attack chain entirely.
-///
-/// This must be called by **every** operation that interpolates a subject into
-/// a request path, on both the Confluent and Apicurio clients.
-pub(crate) fn validate_subject(subject: &str) -> crate::error::Result<()> {
-    if subject.is_empty() {
-        return Err(crate::error::SchemaRegError::config(
-            "subject name must not be empty",
-        ));
-    }
-    if subject.len() > MAX_SUBJECT_LEN {
-        return Err(crate::error::SchemaRegError::config(format!(
-            "subject name is {} bytes, exceeding the {MAX_SUBJECT_LEN}-byte limit",
-            subject.len()
-        )));
-    }
-
-    has_no_dot_segments(subject)?;
-
-    // Defence in depth against double-decoding intermediaries.
-    if subject.contains('%') {
-        let decoded = percent_encoding::percent_decode_str(subject).decode_utf8_lossy();
-        if decoded != subject {
-            has_no_dot_segments(&decoded)?;
-        }
-    }
-    Ok(())
-}
-
-/// Reject `.` and `..` path segments in `candidate`.
-fn has_no_dot_segments(candidate: &str) -> crate::error::Result<()> {
-    for segment in candidate.split(['/', '\\']) {
-        if segment == ".." || segment == "." {
-            return Err(crate::error::SchemaRegError::config(
-                "subject name must not contain '.' or '..' path segments",
-            ));
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::subject::validate_subject;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn validate_subject_accepts_dotted_names() {
-        assert!(validate_subject("com.example.Order-value").is_ok());
-        assert!(validate_subject("orders-value").is_ok());
-        assert!(validate_subject("mygroup/orders-value").is_ok());
-    }
-
-    #[test]
-    fn validate_subject_rejects_traversal() {
-        for bad in ["..", ".", "../admin", "a/../b", "a/./b", "../../config"] {
-            assert!(
-                validate_subject(bad).is_err(),
-                "{bad:?} must be rejected as a traversal attempt"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_subject_rejects_percent_encoded_traversal() {
-        // Neutralised by this crate's own encoder, but recovered by a
-        // double-decoding proxy — rejected as defence in depth.
-        for bad in ["..%2fadmin", "%2e%2e/admin", "%2e%2e%2fadmin", "..%5cadmin"] {
-            assert!(
-                validate_subject(bad).is_err(),
-                "{bad:?} must be rejected: it percent-decodes to a traversal"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_subject_allows_benign_percent_signs() {
-        assert!(validate_subject("orders%20value").is_ok());
-        assert!(validate_subject("100%-complete").is_ok());
-    }
-
-    #[test]
-    fn validate_subject_rejects_empty_and_oversized() {
-        assert!(validate_subject("").is_err());
-        assert!(validate_subject(&"x".repeat(MAX_SUBJECT_LEN + 1)).is_err());
-        assert!(validate_subject(&"x".repeat(MAX_SUBJECT_LEN)).is_ok());
-    }
 
     #[test]
     fn percent_encode_escapes_separators_and_traversal_helpers() {

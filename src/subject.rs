@@ -178,10 +178,159 @@ impl SubjectNameStrategy {
     }
 }
 
+/// Upper bound on a subject name, applied before it is spliced into a URL.
+///
+/// Confluent Schema Registry itself caps subject names well below this; the
+/// limit exists so that a caller-controlled subject cannot be used to build a
+/// multi-megabyte request line.
+#[cfg_attr(
+    not(any(feature = "confluent", feature = "apicurio", feature = "testing")),
+    allow(dead_code)
+)]
+pub(crate) const MAX_SUBJECT_LEN: usize = 512;
+
+/// Validate a caller-supplied subject name before it is spliced into a URL path.
+///
+/// Rejects:
+/// - empty subjects (they would collapse a path segment and hit the wrong endpoint)
+/// - `.` and `..` path segments (traversal — see below)
+/// - subjects that *percent-decode* to a `.` or `..` segment (defence in depth)
+/// - subjects longer than [`MAX_SUBJECT_LEN`]
+///
+/// The percent-encoder intentionally preserves `.` so that dotted subjects such
+/// as `com.example.Order-value` round-trip unchanged. That means a bare `..`
+/// segment would survive URL encoding and could be collapsed by an intermediate
+/// proxy or by the registry's own router, turning
+/// `DELETE /subjects/..` into `DELETE /subjects`. Rejecting the segment outright
+/// is the only encoding-independent defence.
+///
+/// The decoded re-check covers a second class of target: this crate encodes
+/// `..%2fadmin` correctly, to the single literal segment `..%252fadmin`, but a
+/// proxy or gateway that decodes the path *twice* — a well-documented class of
+/// misconfiguration — would recover `../admin`. Screening the decoded form
+/// costs one allocation on a non-hot path and removes the crate from that
+/// attack chain entirely.
+///
+/// This must be called by **every** operation that interpolates a subject into
+/// a request path, on both the Confluent and Apicurio clients — and by the
+/// in-memory test registry, so a test fails where production would.
+#[cfg_attr(
+    not(any(feature = "confluent", feature = "apicurio", feature = "testing")),
+    allow(dead_code)
+)]
+pub(crate) fn validate_subject(subject: &str) -> crate::error::Result<()> {
+    if subject.is_empty() {
+        return Err(crate::error::SchemaRegError::config(
+            "subject name must not be empty",
+        ));
+    }
+    if subject.len() > MAX_SUBJECT_LEN {
+        return Err(crate::error::SchemaRegError::config(format!(
+            "subject name is {} bytes, exceeding the {MAX_SUBJECT_LEN}-byte limit",
+            subject.len()
+        )));
+    }
+
+    has_no_dot_segments(subject)?;
+
+    // Defence in depth against double-decoding intermediaries.
+    if subject.contains('%') {
+        let decoded = percent_decode(subject);
+        if decoded != subject.as_bytes() {
+            has_no_dot_segments(&String::from_utf8_lossy(&decoded))?;
+        }
+    }
+    Ok(())
+}
+
+/// Reject `.` and `..` path segments in `candidate`.
+#[cfg_attr(
+    not(any(feature = "confluent", feature = "apicurio", feature = "testing")),
+    allow(dead_code)
+)]
+fn has_no_dot_segments(candidate: &str) -> crate::error::Result<()> {
+    for segment in candidate.split(['/', '\\']) {
+        if segment == ".." || segment == "." {
+            return Err(crate::error::SchemaRegError::config(
+                "subject name must not contain '.' or '..' path segments",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Decode `%XX` escapes; anything else, malformed escapes included, is kept.
+#[cfg_attr(
+    not(any(feature = "confluent", feature = "apicurio", feature = "testing")),
+    allow(dead_code)
+)]
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex(h), hex(l))
+        {
+            // Two hex digits always fit in a byte.
+            out.push(u8::try_from(h * 16 + l).unwrap_or(u8::MAX));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_subject_accepts_dotted_names() {
+        assert!(validate_subject("com.example.Order-value").is_ok());
+        assert!(validate_subject("orders-value").is_ok());
+        assert!(validate_subject("mygroup/orders-value").is_ok());
+    }
+
+    #[test]
+    fn validate_subject_rejects_traversal() {
+        for bad in ["..", ".", "../admin", "a/../b", "a/./b", "../../config"] {
+            assert!(
+                validate_subject(bad).is_err(),
+                "{bad:?} must be rejected as a traversal attempt"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_subject_rejects_percent_encoded_traversal() {
+        // Neutralised by this crate's own encoder, but recovered by a
+        // double-decoding proxy — rejected as defence in depth.
+        for bad in ["..%2fadmin", "%2e%2e/admin", "%2e%2e%2fadmin", "..%5cadmin"] {
+            assert!(
+                validate_subject(bad).is_err(),
+                "{bad:?} must be rejected: it percent-decodes to a traversal"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_subject_allows_benign_percent_signs() {
+        assert!(validate_subject("orders%20value").is_ok());
+        assert!(validate_subject("100%-complete").is_ok());
+    }
+
+    #[test]
+    fn validate_subject_rejects_empty_and_oversized() {
+        assert!(validate_subject("").is_err());
+        assert!(validate_subject(&"x".repeat(MAX_SUBJECT_LEN + 1)).is_err());
+        assert!(validate_subject(&"x".repeat(MAX_SUBJECT_LEN)).is_ok());
+    }
 
     #[test]
     fn test_subject_default_is_topic_name() {

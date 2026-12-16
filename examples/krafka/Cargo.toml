@@ -10,7 +10,7 @@ publish      = false
 
 [dependencies]
 schemreg = { path = "../..", features = ["avro"] }
-krafka   = { version = "0.33", default-features = false, features = ["rustls-aws-lc-rs"] }
+krafka   = { version = "0.35", default-features = false, features = ["rustls-aws-lc-rs"] }
 bytes    = "1"
 serde    = { version = "1", features = ["derive"] }
 tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }

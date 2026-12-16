@@ -12,10 +12,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 schemreg = { path = ".." }
+serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
 
 [features]
-codecs = ["schemreg/avro", "schemreg/json", "schemreg/protobuf", "dep:tokio"]
+codecs = ["schemreg/avro", "schemreg/json", "schemreg/protobuf", "dep:serde_json", "dep:tokio"]
 
 [[bin]]
 name = "records"

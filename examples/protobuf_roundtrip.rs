@@ -170,7 +170,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     order.set_field_by_name("id", Value::String("order-1".into()));
 
     let framed = encoder
-        .encode(&order, "orders", EncodeTarget::Value)
+        .encode(&order, "orders", EncodeTarget::Value, ())
         .await?;
     println!("  framed: {}", hex(&framed));
     println!("          ^^ magic  ^^^^^^^^^^^ id     ^^ index (single byte!)");
@@ -202,7 +202,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     line.set_field_by_name("sku", Value::String("WIDGET-9".into()));
 
     let framed = line_encoder
-        .encode(&line, "invoices", EncodeTarget::Value)
+        .encode(&line, "invoices", EncodeTarget::Value, ())
         .await?;
     println!("  framed: {}", hex(&framed));
     println!("                             ^^^^^^^^ ZigZag(count=2)=4, then [1, 0]");
@@ -231,11 +231,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut invoice = DynamicMessage::new(invoice_desc);
     invoice.set_field_by_name("id", Value::String("INV-1".into()));
     let invoice_framed = invoice_encoder
-        .encode(&invoice, "mixed", EncodeTarget::Value)
+        .encode(&invoice, "mixed", EncodeTarget::Value, ())
         .await?;
 
-    let strict =
-        ProtobufSchemaDecoder::new(Arc::clone(&registry)).with_expected_descriptor(&order_desc)?;
+    let strict = ProtobufSchemaDecoder::builder()
+        .registry(Arc::clone(&registry))
+        .expected_descriptor(order_desc)
+        .build()?;
     match strict.unframe(&invoice_framed) {
         Ok(_) => panic!("an Invoice must not be accepted as an Order"),
         Err(e) => println!("  Invoice bytes rejected by an Order decoder: {e}\n"),

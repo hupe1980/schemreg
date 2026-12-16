@@ -37,7 +37,7 @@ let encoder = AvroSchemaEncoder::builder()
 
 let side = EncodeTarget::Value;
 encoder.prepare("orders", side).await?;
-let bytes = encoder.try_encode_ser(&"ready", "orders", side)?;
+let bytes = encoder.try_encode(&"ready", "orders", side, ())?;
 ```
 '''
 
@@ -67,10 +67,12 @@ __value_schema_id: 01 8f 14 e4 …
 features = [
   { title = "Borrowed payloads", body = "Inspect a Confluent prefix without copying the record body." },
   { title = "Cache-only callbacks", body = "Encode and decode without network I/O. A cold cache tells you which subject, schema ID or GUID to prepare." },
-  { title = "Header-first decoding", body = "Pass the record headers and payload together. The last matching key or value header takes precedence." },
+  { title = "Header hygiene", body = "Encoders take the outbound headers: header placement replaces a stale schema-ID header, prefix placement strips it. Forwarded records cannot decode under the wrong schema." },
   { title = "Renewable credentials", body = "Concurrent requests share one token refresh. If renewal fails, the client can reuse a valid token until it expires." },
-  { title = "Bounded caches", body = "Concurrent misses for one key share a fetch. Cancellation wakes waiting callers." },
+  { title = "Observable caches", body = "Concurrent misses share one fetch. Cache statistics report hits, misses and evictions; tracing spans cover every fill and registry request." },
   { title = "Protobuf message indexes", body = "Derive the message path from a compiled descriptor and check it on decode." },
+  { title = "Data contracts", body = "Rules attached to a schema are refused rather than silently skipped. Pin the writer by metadata, such as a major version." },
+  { title = "In-memory registry", body = "The testing feature ships a Confluent-semantics registry with failure injection and call counters for your own tests." },
 ]
 
 producer_points = [
@@ -86,14 +88,13 @@ let encoder = AvroSchemaEncoder::builder()
     .schema(ORDER_SCHEMA)
     .resolution(SchemaResolution::LookupOnly)
     .framing(Framing::SchemaGuid)
+    .placement(SchemaIdPlacement::Header)
     .build()?;
 
-let record = encoder
-    .encode_with_header(order, "orders", EncodeTarget::Value)
+// Replaces any inbound __value_schema_id; the payload stays unframed.
+let payload = encoder
+    .encode(&order, "orders", EncodeTarget::Value, &mut headers)
     .await?;
-
-// Send record.payload with this Kafka header.
-let header = (record.header_name, record.header_value);
 ```
 '''
 

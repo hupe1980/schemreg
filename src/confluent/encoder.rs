@@ -1,29 +1,35 @@
 //! Confluent wire-format schema encoder.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 
 use bytes::Bytes;
 
+use crate::cache::DEFAULT_CACHE_CAPACITY;
 use crate::cache_inner::InMemoryCache;
 use crate::error::{Result, SchemaRegError};
 use crate::resolver::{
-    DEFAULT_MAX_SUBJECT_CACHE_ENTRIES, Framing, SchemaResolution, resolve_schema_key,
-    subject_resolution_cancelled,
+    ContractPolicy, Framing, SchemaResolution, resolve_schema_key, subject_resolution_cancelled,
 };
 use crate::subject::SubjectNameStrategy;
-use crate::traits::{PayloadEncoder, SchemaRegistryClient};
+use crate::traits::SchemaRegistryClient;
 use crate::types::{EncodeTarget, SchemaId, SchemaKey, SchemaReference, SchemaType};
-use crate::wire::{HeaderFramed, encode_protobuf_wire_format, encode_wire_format};
+use crate::wire::{RecordHeaders, SchemaIdPlacement, check_headers, frame_record};
 
-/// A [`PayloadEncoder`] that registers schemas with a Confluent-compatible
-/// registry and frames encoded payloads with the 5-byte Confluent wire format.
+/// Frames payloads you serialized yourself — with any library, in any of the
+/// three formats — for a Confluent-compatible registry.
+///
+/// It resolves the subject (registering the schema by default), caches the
+/// identifier, and writes it as a wire prefix or as a schema-id header, per
+/// [`placement`](ConfluentSchemaEncoderBuilder::placement). To serialize *and*
+/// frame in one step use the format codecs, which share this shape.
 pub struct ConfluentSchemaEncoder<C> {
     registry: C,
     schema: String,
     schema_type: SchemaType,
     strategy: SubjectNameStrategy,
+    record_name: Option<String>,
+    placement: SchemaIdPlacement,
+    contract: ContractPolicy,
     references: Vec<SchemaReference>,
     /// For Protobuf schemas: the message-index path used when framing payloads.
     ///
@@ -63,6 +69,7 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
                     &self.schema,
                     self.schema_type,
                     &self.references,
+                    &self.contract,
                 )
                 .await
                 .map(std::sync::Arc::new)
@@ -72,23 +79,15 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
     }
 
     /// The subject this encoder would use for `topic` and `target`.
-    fn subject_for(
-        &self,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Result<String> {
-        self.strategy.subject_name(topic, record_name, target)
+    fn subject_for(&self, topic: &str, target: EncodeTarget) -> Result<String> {
+        self.strategy
+            .subject_name(topic, self.record_name.as_deref(), target)
     }
 
-    /// Frame `payload` for the identifier `key`, adding the Protobuf
-    /// message-index array when the schema type calls for one.
-    fn frame(&self, key: SchemaKey, payload: &[u8]) -> Bytes {
-        if self.schema_type == SchemaType::Protobuf {
-            encode_protobuf_wire_format(key, &self.protobuf_message_indexes, payload)
-        } else {
-            encode_wire_format(key, payload)
-        }
+    /// The Protobuf message-index path, when the schema type calls for one.
+    fn message_indexes(&self) -> Option<&[u32]> {
+        (self.schema_type == SchemaType::Protobuf)
+            .then_some(self.protobuf_message_indexes.as_slice())
     }
 
     /// The cached identifier for `subject`, without ever resolving it.
@@ -97,12 +96,6 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
             .get(&subject)
             .map(|key| *key)
             .ok_or_else(|| SchemaRegError::subject_not_prepared(subject))
-    }
-
-    fn header_frame(&self, key: SchemaKey, payload: Bytes, target: EncodeTarget) -> HeaderFramed {
-        let indexes = (self.schema_type == SchemaType::Protobuf)
-            .then_some(self.protobuf_message_indexes.as_slice());
-        HeaderFramed::new(target, key, indexes, payload)
     }
 
     /// Resolve the subject for `topic` and `target` now, exactly as the first
@@ -115,34 +108,43 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
     ///
     /// # Errors
     ///
-    /// As [`encode`](Self::encode).
-    pub async fn prepare(
-        &self,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Result<SchemaKey> {
-        self.resolve_key(&self.subject_for(topic, record_name, target)?)
-            .await
+    /// A strategy error, or the registry's error while resolving the subject.
+    #[tracing::instrument(name = "schemreg.prepare", level = "debug", skip_all, fields(schemreg.codec = "confluent", schemreg.target = %target))]
+    pub async fn prepare(&self, topic: &str, target: EncodeTarget) -> Result<SchemaKey> {
+        self.resolve_key(&self.subject_for(topic, target)?).await
     }
 
-    /// Frame an already-serialised `payload` with the subject's identifier.
+    /// Frame an already-serialized `payload` with the subject's identifier and
+    /// bring the record's `headers` in line with it.
     ///
-    /// `record_name` is required by the `RecordName` and `TopicRecordName`
-    /// subject strategies and ignored by `TopicName`.
+    /// With prefix placement (the default) the identifier is prepended and any
+    /// schema-id header of `target`'s side is removed — one copied from an
+    /// inbound record would otherwise win at decode time. With header placement
+    /// the payload is returned as is and that side's schema-id header is
+    /// replaced. Pass `()` for a record without headers; see [`RecordHeaders`].
     ///
     /// # Errors
     ///
-    /// A strategy error, or the registry's error while resolving the subject.
+    /// A strategy error, the registry's error while resolving the subject, or
+    /// a configuration error for header placement with `()` as the headers.
     pub async fn encode(
         &self,
-        payload: Bytes,
+        payload: impl Into<Bytes>,
         topic: &str,
-        record_name: Option<&str>,
         target: EncodeTarget,
+        headers: impl RecordHeaders,
     ) -> Result<Bytes> {
-        let key = self.prepare(topic, record_name, target).await?;
-        Ok(self.frame(key, &payload))
+        check_headers(self.placement, &headers)?;
+        let key = self.prepare(topic, target).await?;
+        let payload: Bytes = payload.into();
+        frame_record(
+            target,
+            self.placement,
+            key,
+            self.message_indexes(),
+            payload,
+            headers,
+        )
     }
 
     /// [`encode`](Self::encode), synchronously, from the subject cache only.
@@ -154,60 +156,24 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
     ///
     /// [`SchemaRegError::NotCached`] if the subject was never resolved — call
     /// [`prepare`](Self::prepare) first — or was invalidated or evicted since;
-    /// otherwise a strategy error.
+    /// otherwise as [`encode`](Self::encode).
     pub fn try_encode(
         &self,
-        payload: &[u8],
+        payload: impl Into<Bytes>,
         topic: &str,
-        record_name: Option<&str>,
         target: EncodeTarget,
+        headers: impl RecordHeaders,
     ) -> Result<Bytes> {
-        let key = self.cached_key(self.subject_for(topic, record_name, target)?)?;
-        Ok(self.frame(key, payload))
-    }
-
-    /// Frame `payload` with the identifier in a Kafka header instead of in the
-    /// payload prefix — the placement Confluent Platform 8 introduced.
-    ///
-    /// The returned [`HeaderFramed`] carries the header name, the header value,
-    /// and an **unprefixed** payload. Write all three: a consumer that never
-    /// sees the header cannot recover the schema.
-    ///
-    /// Which identifier goes in the header follows the builder's
-    /// [`framing`](ConfluentSchemaEncoderBuilder::framing) setting. Confluent's
-    /// own header serializer always emits a GUID, so
-    /// [`Framing::SchemaGuid`] is the interoperable choice; an ID is accepted so
-    /// header placement also works against a registry that has no GUIDs.
-    ///
-    /// # Errors
-    ///
-    /// As [`encode`](Self::encode).
-    pub async fn encode_with_header(
-        &self,
-        payload: Bytes,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Result<HeaderFramed> {
-        let key = self.prepare(topic, record_name, target).await?;
-        Ok(self.header_frame(key, payload, target))
-    }
-
-    /// [`encode_with_header`](Self::encode_with_header), synchronously, from
-    /// the subject cache only.
-    ///
-    /// # Errors
-    ///
-    /// As [`try_encode`](Self::try_encode).
-    pub fn try_encode_with_header(
-        &self,
-        payload: Bytes,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Result<HeaderFramed> {
-        let key = self.cached_key(self.subject_for(topic, record_name, target)?)?;
-        Ok(self.header_frame(key, payload, target))
+        let key = self.cached_key(self.subject_for(topic, target)?)?;
+        let payload: Bytes = payload.into();
+        frame_record(
+            target,
+            self.placement,
+            key,
+            self.message_indexes(),
+            payload,
+            headers,
+        )
     }
 
     /// Return the cached identifier for the given subject, if already resolved.
@@ -215,7 +181,7 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
     /// Returns `None` if the subject has not yet been encoded against or
     /// [prepared](Self::prepare). Never triggers a resolution.
     pub fn cached_schema_key(&self, subject: &str) -> Option<SchemaKey> {
-        self.key_cache.get(&subject.to_string()).map(|key| *key)
+        self.key_cache.peek(&subject.to_string()).map(|key| *key)
     }
 
     /// Return the cached schema ID for the given subject, if already resolved
@@ -230,6 +196,13 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoder<C> {
     /// Number of `subject → identifier` mappings currently cached.
     pub fn cached_subject_count(&self) -> usize {
         self.key_cache.len()
+    }
+
+    /// Hit, miss, eviction and fill counters of the subject cache; see
+    /// [`CacheStats`](crate::CacheStats).
+    #[must_use]
+    pub fn stats(&self) -> crate::CacheStats {
+        self.key_cache.stats()
     }
 
     /// Forget the cached identifier for `subject`, forcing the next encode to
@@ -250,46 +223,9 @@ impl<C: SchemaRegistryClient> fmt::Debug for ConfluentSchemaEncoder<C> {
             .field("strategy", &self.strategy)
             .field("resolution", &self.resolution)
             .field("framing", &self.framing)
+            .field("placement", &self.placement)
             .field("cached_subjects", &self.key_cache.len())
             .finish()
-    }
-}
-
-impl<C: SchemaRegistryClient> PayloadEncoder for ConfluentSchemaEncoder<C> {
-    fn encode(
-        &self,
-        payload: Bytes,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
-        let topic = topic.to_string();
-        let record_name = record_name.map(str::to_string);
-        Box::pin(async move {
-            ConfluentSchemaEncoder::encode(self, payload, &topic, record_name.as_deref(), target)
-                .await
-        })
-    }
-
-    fn encode_with_header(
-        &self,
-        payload: Bytes,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<HeaderFramed>> + Send + '_>> {
-        let topic = topic.to_string();
-        let record_name = record_name.map(str::to_string);
-        Box::pin(async move {
-            ConfluentSchemaEncoder::encode_with_header(
-                self,
-                payload,
-                &topic,
-                record_name.as_deref(),
-                target,
-            )
-            .await
-        })
     }
 }
 
@@ -299,11 +235,14 @@ pub struct ConfluentSchemaEncoderBuilder<C> {
     schema: Option<String>,
     schema_type: SchemaType,
     strategy: SubjectNameStrategy,
+    record_name: Option<String>,
+    placement: SchemaIdPlacement,
+    contract: ContractPolicy,
     references: Vec<SchemaReference>,
     protobuf_message_indexes: Vec<u32>,
     resolution: SchemaResolution,
     framing: Framing,
-    max_subject_cache_entries: usize,
+    cache_capacity: usize,
 }
 
 impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
@@ -313,11 +252,14 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
             schema: None,
             schema_type: SchemaType::Avro,
             strategy: SubjectNameStrategy::TopicName,
+            record_name: None,
+            placement: SchemaIdPlacement::Prefix,
+            contract: ContractPolicy::default(),
             references: Vec::new(),
             protobuf_message_indexes: vec![0],
             resolution: SchemaResolution::default(),
             framing: Framing::default(),
-            max_subject_cache_entries: DEFAULT_MAX_SUBJECT_CACHE_ENTRIES,
+            cache_capacity: DEFAULT_CACHE_CAPACITY,
         }
     }
 
@@ -337,10 +279,51 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
         self
     }
 
-    /// Bound the `subject → schema ID` cache (default:
-    /// [`DEFAULT_MAX_SUBJECT_CACHE_ENTRIES`]). Values below 1 are clamped to 1.
-    pub fn max_subject_cache_entries(mut self, max_entries: usize) -> Self {
-        self.max_subject_cache_entries = max_entries;
+    /// Where the identifier travels (default: [`SchemaIdPlacement::Prefix`]).
+    ///
+    /// [`SchemaIdPlacement::Header`] writes it to `__key_schema_id` /
+    /// `__value_schema_id` and leaves the payload unprefixed — the placement
+    /// Confluent Platform 8 introduced. Confluent's own header serializer
+    /// always writes a GUID, so pair it with [`Framing::SchemaGuid`] for
+    /// interoperability.
+    #[must_use]
+    pub fn placement(mut self, placement: SchemaIdPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    /// What to do with a schema whose data-contract rules apply on write
+    /// (default: [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)). See
+    /// [`contract`](crate::contract).
+    #[must_use]
+    pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
+        self.contract.rules = policy;
+        self
+    }
+
+    /// A metadata property selecting the version under
+    /// [`SchemaResolution::UseLatestWithMetadata`]; repeat for several.
+    #[must_use]
+    pub fn latest_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.contract
+            .latest_metadata
+            .push((key.into(), value.into()));
+        self
+    }
+
+    /// The record name for the `RecordName` and `TopicRecordName` subject
+    /// strategies; `TopicName` ignores it.
+    #[must_use]
+    pub fn record_name(mut self, name: impl Into<String>) -> Self {
+        self.record_name = Some(name.into());
+        self
+    }
+
+    /// Bound the `subject → identifier` cache (default:
+    /// [`DEFAULT_CACHE_CAPACITY`]). Values below 1 are clamped to 1.
+    #[must_use]
+    pub fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = capacity;
         self
     }
 
@@ -382,6 +365,7 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
 
     /// Build the encoder.
     pub fn build(self) -> Result<ConfluentSchemaEncoder<C>> {
+        self.contract.validate(self.resolution)?;
         let registry = self.registry.ok_or_else(|| {
             SchemaRegError::config("ConfluentSchemaEncoder: registry must be set")
         })?;
@@ -393,14 +377,18 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
             schema,
             schema_type: self.schema_type,
             strategy: self.strategy,
+            record_name: self.record_name,
+            placement: self.placement,
+            contract: self.contract,
             references: self.references,
             protobuf_message_indexes: self.protobuf_message_indexes,
             resolution: self.resolution,
             framing: self.framing,
             key_cache: InMemoryCache::new(
-                Some(self.max_subject_cache_entries.max(1)),
+                Some(self.cache_capacity.max(1)),
                 subject_resolution_cancelled,
-            ),
+            )
+            .named("confluent.encoder.subject"),
         })
     }
 }
@@ -416,6 +404,7 @@ impl<C> fmt::Debug for ConfluentSchemaEncoderBuilder<C> {
             .field("protobuf_message_indexes", &self.protobuf_message_indexes)
             .field("resolution", &self.resolution)
             .field("framing", &self.framing)
+            .field("placement", &self.placement)
             .finish()
     }
 }

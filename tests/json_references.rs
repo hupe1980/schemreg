@@ -135,12 +135,16 @@ impl SchemaRegistryClient for RefRegistry {
 #[tokio::test]
 async fn a_transitive_reference_chain_validates_end_to_end() {
     let registry = Arc::new(RefRegistry::chain());
-    let decoder = JsonSchemaDecoder::with_validation(Arc::clone(&registry));
+    let decoder = JsonSchemaDecoder::builder()
+        .registry(Arc::clone(&registry))
+        .validate(true)
+        .build()
+        .unwrap();
 
     let valid = serde_json::json!({ "id": 1, "shipTo": { "city": { "name": "Berlin" } } });
     let framed = encode_wire_format(1u32, &serde_json::to_vec(&valid).expect("serialises"));
     let decoded = decoder
-        .decode(framed)
+        .decode::<serde_json::Value>(framed)
         .await
         .expect("a conforming document must validate through both references");
     assert_eq!(decoded, valid);
@@ -154,14 +158,18 @@ async fn a_transitive_reference_chain_validates_end_to_end() {
 #[tokio::test]
 async fn a_violation_inside_a_referenced_schema_is_caught() {
     let registry = Arc::new(RefRegistry::chain());
-    let decoder = JsonSchemaDecoder::with_validation(registry);
+    let decoder = JsonSchemaDecoder::builder()
+        .registry(registry)
+        .validate(true)
+        .build()
+        .unwrap();
 
     // `city.name` is required by the deepest schema in the chain.
     let invalid = serde_json::json!({ "id": 1, "shipTo": { "city": { } } });
     let framed = encode_wire_format(1u32, &serde_json::to_vec(&invalid).expect("serialises"));
 
     let err = decoder
-        .decode(framed)
+        .decode::<serde_json::Value>(framed)
         .await
         .expect_err("the nested constraint must be enforced");
     assert!(err.is_wire_format_error(), "{err}");
@@ -172,13 +180,17 @@ async fn a_violation_inside_a_referenced_schema_is_caught() {
 #[tokio::test]
 async fn the_closure_is_resolved_once_per_schema_id() {
     let registry = Arc::new(RefRegistry::chain());
-    let decoder = JsonSchemaDecoder::with_validation(Arc::clone(&registry));
+    let decoder = JsonSchemaDecoder::builder()
+        .registry(Arc::clone(&registry))
+        .validate(true)
+        .build()
+        .unwrap();
 
     let doc = serde_json::json!({ "id": 1, "shipTo": { "city": { "name": "Berlin" } } });
     let body = serde_json::to_vec(&doc).expect("serialises");
     for _ in 0..4 {
         decoder
-            .decode(encode_wire_format(1u32, &body))
+            .decode::<serde_json::Value>(encode_wire_format(1u32, &body))
             .await
             .expect("decodes");
     }
@@ -220,12 +232,18 @@ async fn a_reference_cycle_terminates() {
     }
 
     let registry = Arc::new(RefRegistry::cyclic());
-    let decoder = JsonSchemaDecoder::with_validation(Cyclic(Arc::clone(&registry)));
+    let decoder = JsonSchemaDecoder::builder()
+        .registry(Cyclic(Arc::clone(&registry)))
+        .validate(true)
+        .build()
+        .unwrap();
 
     // Terminates at all — this is the assertion; the outcome may legitimately
     // be either success (a recursive schema constrains nothing here) or a
     // compile error, but it must not hang or overflow.
-    let _ = decoder.decode(encode_wire_format(1u32, b"{}")).await;
+    let _ = decoder
+        .decode::<serde_json::Value>(encode_wire_format(1u32, b"{}"))
+        .await;
 
     // Each of the two subjects in the cycle is fetched exactly once.
     assert_eq!(registry.fetches.load(Ordering::SeqCst), 2);
@@ -265,6 +283,7 @@ async fn dependencies_make_the_encoder_validate_through_references() {
             &serde_json::json!({ "id": 1, "shipTo": { "city": { "name": "Berlin" } } }),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .expect("a conforming document encodes");
@@ -274,6 +293,7 @@ async fn dependencies_make_the_encoder_validate_through_references() {
             &serde_json::json!({ "id": 1, "shipTo": { "city": {} } }),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .expect_err("the nested constraint must be enforced on encode too");
@@ -358,7 +378,10 @@ async fn a_non_validating_decoder_never_resolves_references() {
     let decoder = JsonSchemaDecoder::new(Arc::clone(&registry));
     let framed = encode_wire_format(1u32, br#"{"anything":true}"#);
 
-    let value = decoder.decode(framed).await.expect("decodes");
+    let value = decoder
+        .decode::<serde_json::Value>(framed)
+        .await
+        .expect("decodes");
     assert_eq!(value, serde_json::json!({ "anything": true }));
     assert_eq!(registry.fetches.load(Ordering::SeqCst), 0);
 }
@@ -380,6 +403,7 @@ async fn a_relative_ref_resolves_from_the_synthetic_base() {
             &serde_json::json!({ "n": {} }),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .expect_err("the referenced constraint must be enforced");
@@ -402,6 +426,7 @@ async fn framing_is_unaffected_by_reference_resolution() {
             &serde_json::json!({ "id": 1, "shipTo": { "city": { "name": "Berlin" } } }),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .expect("encodes");
@@ -428,7 +453,7 @@ async fn latest_writer_resolves_its_own_transitive_closure_once() -> Result<()> 
         .build()?;
     enc.prepare("orders", EncodeTarget::Value).await?;
     assert!(
-        enc.try_encode(&serde_json::json!({}), "orders", EncodeTarget::Value)
+        enc.try_encode(&serde_json::json!({}), "orders", EncodeTarget::Value, ())
             .is_err()
     );
     assert_eq!(registry.fetches.load(Ordering::SeqCst), 3);
@@ -462,7 +487,7 @@ async fn latest_writer_bounds_fetches_before_request_and_never_caches_failure() 
     assert!(error.to_string().contains("256"));
     assert_eq!(registry.fetches.load(Ordering::SeqCst), 257);
     assert!(
-        enc.try_encode(&serde_json::json!({}), "orders", EncodeTarget::Value)
+        enc.try_encode(&serde_json::json!({}), "orders", EncodeTarget::Value, ())
             .unwrap_err()
             .is_not_cached()
     );

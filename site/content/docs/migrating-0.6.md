@@ -2,7 +2,7 @@
 title = "Migrating to 0.6"
 description = "Upgrade path from schemreg 0.5.x to 0.6.0: the Avro decoder gains a builder, reader schemas resolve their own references, and dependency order stops mattering."
 in_search_index = false
-weight = 14
+weight = 21
 [extra]
 legacy = true
 +++

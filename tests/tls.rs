@@ -99,12 +99,15 @@ async fn serve_response(
     require_client_cert: bool,
     response: Arc<str>,
 ) -> Server {
-    let builder = ServerConfig::builder_with_protocol_versions(versions);
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(versions)
+        .unwrap();
     let builder = if require_client_cert {
         let mut roots = RootCertStore::empty();
         roots.add(pki.ca_der.clone()).unwrap();
         builder.with_client_cert_verifier(
-            WebPkiClientVerifier::builder(Arc::new(roots))
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
                 .unwrap(),
         )

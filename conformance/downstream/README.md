@@ -1,6 +1,6 @@
 # Public contract review
 
-Install cargo-semver-checks 0.51.0 and run `just api-contract` from a checkout
+Install cargo-semver-checks 0.52.0 and run `just api-contract` from a checkout
 with the v0.10.0 commit (d7badfd6c3840a59f7a7ca29d7b1f8d5f3ed60a7).
 Use the same compiler for both revisions. Each comparison has a 20-minute timeout. A failed comparison or consumer build blocks release.
 

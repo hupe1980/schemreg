@@ -1,5 +1,5 @@
 +++
-title = "Schema caching and invalidation"
+title = "Schema registry caching and invalidation"
 description = "Which Kafka schema lookups are cached? Learn when schemreg fetches a writer, how to prepare a decoder by ID or GUID, and how to invalidate stale entries."
 weight = 6
 +++
@@ -20,7 +20,7 @@ and populate the indexes for the identifiers in the response.
 ```rust,ignore
 use schemreg::CachedSchemaRegistry;
 
-let cached = CachedSchemaRegistry::with_max_entries(registry, 512);
+let cached = CachedSchemaRegistry::with_capacity(registry, 512);
 ```
 
 ## Does an ID lookup also cache the GUID?
@@ -40,7 +40,7 @@ prepare a codec. See [deferred lookups](@/docs/kafka-integration.md#how-do-i-def
 
 | Property | Guarantee |
 |---|---|
-| Bound | Default 1 000 entries per cache; the oldest **inserted** entry is evicted on overflow (FIFO) |
+| Bound | Default 1 000 entries per cache (`DEFAULT_CACHE_CAPACITY`; every codec builder takes `cache_capacity(n)`); the oldest **inserted** entry is evicted on overflow (FIFO) |
 | Coalescing | N concurrent cold misses for one key ⇒ exactly one backend request |
 | Cancellation | If the leading task is aborted, every waiter is woken with an error — never a hang |
 | Errors | Propagated to every waiter, never cached, so a transient failure does not become sticky |
@@ -49,7 +49,7 @@ prepare a codec. See [deferred lookups](@/docs/kafka-integration.md#how-do-i-def
 
 Reads do not change eviction order.
 
-## Pre-warming
+## How do I pre-warm the cache?
 
 ```rust,ignore
 // 16 concurrent fetches, no per-batch barrier: a new fetch starts as soon as
@@ -63,7 +63,7 @@ if let Err(e) = cached.warm_cache([1u32, 2, 3]).await {
 
 Warming attempts every ID. Inspect the failures and retry only transient errors.
 
-## Invalidation
+## How do I invalidate cached schemas?
 
 ```rust,ignore
 cached.invalidate(2u32);                     // one ID
@@ -75,18 +75,19 @@ cached.clear_cache();                        // everything
 `invalidate_subject` scans for entries carrying that subject. For entries
 fetched by bare ID or GUID without a subject, invalidate the identifier directly.
 
-## Memory
+## How much memory do the caches use?
 
-A cache hit clones an `Arc<Schema>` in constant time. The entry limit
-bounds the number of schemas, so account for schema size when
-[sizing the caches](@/docs/performance.md).
+At most `capacity` schemas per cache, each shared as one `Arc<Schema>`, so
+memory is the entry limit times your schema size. A hit clones the `Arc` in
+constant time. See [sizing the caches](@/docs/performance.md).
 
-## Observability
+## How do I monitor the caches?
 
 ```rust,ignore
-cached.cache_len();        // schemas cached by ID
-cached.guid_cache_len();   // schemas cached by GUID
-cached.cache_is_empty();
+let stats = cached.stats();          // the ID cache
+let guids = cached.guid_stats();     // the GUID cache
+println!("{} of {} entries, hit ratio {:.2}", stats.entries, stats.capacity, stats.hit_ratio());
 ```
 
-Check both lengths to monitor occupancy. `cache_is_empty()` checks both indexes.
+Every cache owner, including each codec, exposes `stats()`. See
+[Observability](@/docs/observability.md) for the counters and tracing spans.

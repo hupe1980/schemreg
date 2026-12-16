@@ -8,9 +8,73 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ---
 
+## [0.12.0] — 2026-12-16
+
+A hard cut: every codec has one shape, and encoders keep the record's schema-ID
+header in sync. See the [migration guide](https://hupe1980.github.io/schemreg/docs/migrating-0-12/).
+
+### Breaking
+
+- Every `encode` / `try_encode` takes the record's headers as a fourth argument
+  (`()` for none). Prefix placement removes that side's schema-ID header; header
+  placement replaces it. Headers change only after a successful encode.
+- Header placement is the builder setting `.placement(SchemaIdPlacement::Header)`.
+  `encode_with_header`, `try_encode_with_header`, their `_ser` variants and
+  `HeaderFramed` are removed.
+- The serde form is the plain name. Avro: `encode_ser` → `encode`,
+  `decode_de` → `decode`; the `apache_avro::types::Value` forms are now
+  `encode_value` / `decode_value` (and `try_*`). JSON: `encode` takes any
+  `Serialize`, `decode` returns any `DeserializeOwned`.
+- `JsonSchemaDecoder::with_validation` → `JsonSchemaDecoder::builder()…validate(true)`;
+  the JSON encoder's `validate_on_encode` → `validate`.
+- `ProtobufSchemaDecoder::with_expected_descriptor` →
+  `ProtobufSchemaDecoder::builder()…expected_descriptor(d)`.
+- `ConfluentSchemaEncoder::encode` takes `(payload, topic, target, headers)`;
+  `record_name` moved to the builder.
+- Cache sizing has one name: `with_capacity` on the registry caches,
+  `cache_capacity` on every codec builder, and `DEFAULT_CACHE_CAPACITY`
+  replacing the five `DEFAULT_MAX_*_ENTRIES` constants.
+- `WireRecord::from_headers` takes `&impl RecordHeaders` instead of an iterator.
+- `PayloadEncoder` and `PayloadDecoder` are removed.
+- Data-contract rules that would apply are refused with the new
+  `SchemaRegError::RuleRefused`. Opt out per codec with `RulePolicy::Ignore`.
+  Under `AutoRegister` the encoder fetches the registered version once per
+  subject to read its rules.
+- `Schema` gains the public fields `metadata` and `rule_set`.
+
+### Added
+
+- `RecordHeaders`, implemented for `Vec<(String, Bytes)>`,
+  `Vec<(String, Option<Bytes>)>` (krafka), `Vec<(String, Vec<u8>)>` and `()`.
+- `WireRecord::from_header_iter` for borrowed headers such as rdkafka's.
+- `EncodeTarget::from_is_key`.
+- `CacheStats` from `stats()` on every cache owner, plus `guid_stats()`.
+  Tracing spans `schemreg.prepare`, `schemreg.cache.fill` and
+  `schemreg.registry.request`; the warm path emits nothing.
+- The `testing` feature: `testing::InMemoryRegistry` with Confluent semantics,
+  read-only mode, call counters and failure injection.
+- Data contracts: `ContractMetadata`, `RuleSet`, `Rule`, `RulePolicy`;
+  `SchemaResolution::UseLatestWithMetadata` with `.latest_metadata(k, v)`;
+  `ConfluentSchemaRegistry::register_schema_with_contract` and
+  `SchemaRegistryClient::get_latest_with_metadata`.
+
+### Security
+
+- A registry-served rule set is rejected when it has more than 256 rules or a
+  rule parameter over 64 KiB. Refusal and warning messages name rules but never
+  include rule bodies, and escape names and types.
+
+### Fixed
+
+- A record re-produced with forwarded headers could carry a stale
+  `__value_schema_id`, which header-first consumers used to decode the new
+  payload under the old schema, sometimes without an error.
+
 ## [0.11.0] — 2026-12-16
 
 ### Breaking
+
+See the [migration guide](https://hupe1980.github.io/schemreg/docs/migrating-0-11/).
 
 - Token callbacks and `AccessToken::new` now return `Result<AccessToken, TokenError>`.
   Replace `SchemaRegError::TokenUnavailable` and `TokenTimeout` matches with
@@ -41,6 +105,8 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ### Breaking
 
+See the [migration guide](https://hupe1980.github.io/schemreg/docs/migrating-0-10/).
+
 - `SchemaRegError::NotCached` now carries `CacheMiss` instead of `String`.
   Use `missing_schema_key()` for a decoder ID or GUID and `missing_subject()`
   for an encoder subject. `is_not_cached()` and the displayed message are unchanged.
@@ -48,6 +114,8 @@ one is listed under a `Breaking` heading with the migration it requires.
 ## [0.9.0] — 2026-12-15
 
 ### Breaking
+
+See the [migration guide](https://hupe1980.github.io/schemreg/docs/migrating-0-9/).
 
 - `UseLatestVersion` rejects a different schema type. Validated JSON must
   satisfy both the local and selected writer schemas. Protobuf requires
