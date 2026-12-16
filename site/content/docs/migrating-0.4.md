@@ -2,7 +2,7 @@
 title = "Migrating to 0.4"
 description = "Upgrade path from schemreg 0.3.x to 0.4.0, including the critical Protobuf message-index framing fix."
 in_search_index = false
-weight = 16
+weight = 23
 [extra]
 legacy = true
 +++

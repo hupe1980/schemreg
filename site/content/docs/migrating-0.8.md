@@ -2,7 +2,7 @@
 title = "Migrating to 0.8"
 description = "Upgrade path from schemreg 0.7.x to 0.8.0: Apicurio wire IDs become content IDs, Protobuf decoding is synchronous, and registry errors carry their HTTP status."
 in_search_index = false
-weight = 12
+weight = 19
 [extra]
 legacy = true
 +++

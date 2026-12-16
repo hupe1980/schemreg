@@ -19,24 +19,12 @@
 //! [`JsonSchemaEncoder`]: crate::JsonSchemaEncoder
 //! [`ProtobufSchemaEncoder`]: crate::ProtobufSchemaEncoder
 
+use crate::contract::{Direction, RulePolicy};
 use crate::error::{Result, SchemaRegError, error_code};
 use crate::traits::SchemaRegistryClient;
 use std::sync::Arc;
 
 use crate::types::{Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaType};
-
-/// Default bound on the number of `subject → identifier` mappings an encoder
-/// keeps in memory.
-///
-/// Subjects are derived from the topic set a producer writes to, so this is
-/// normally bounded by application configuration rather than by traffic. The
-/// bound exists for the one case where it is not: a
-/// [`SubjectNameStrategy::Custom`](crate::SubjectNameStrategy::Custom) that
-/// derives subjects from message content.
-///
-/// Eviction is cheap here — every resolution mode is idempotent, so a
-/// re-resolved subject costs one extra round-trip and returns the same answer.
-pub const DEFAULT_MAX_SUBJECT_CACHE_ENTRIES: usize = 1000;
 
 // ── SchemaResolution ──────────────────────────────────────────────────────
 
@@ -111,6 +99,14 @@ pub enum SchemaResolution {
     ///
     /// [`invalidate_subject`]: crate::AvroSchemaEncoder::invalidate_subject
     UseLatestVersion,
+
+    /// Frame with the latest version whose data-contract metadata carries the
+    /// properties set with the builder's `latest_metadata(key, value)` — e.g.
+    /// `application.major.version = 2` — so a producer stays on its major
+    /// version while minor versions roll out. Matches
+    /// `use.latest.with.metadata`; otherwise behaves like
+    /// [`UseLatestVersion`](Self::UseLatestVersion), cached per subject.
+    UseLatestWithMetadata,
 }
 
 impl SchemaResolution {
@@ -129,12 +125,9 @@ impl SchemaResolution {
 /// [`decode_wire_format`](crate::decode_wire_format) reports a
 /// [`SchemaKey`] rather than committing to one.
 ///
-/// This selects the *identifier*, not its *placement*. Placement is the choice
-/// of method: `encode` puts the prefix in front of the payload, while
-/// [`encode_with_header`] returns the same prefix as a Kafka header value
-/// alongside an unprefixed payload.
-///
-/// [`encode_with_header`]: crate::AvroSchemaEncoder::encode_with_header
+/// This selects the *identifier*, not its *placement*: whether the same bytes
+/// travel in front of the payload or in a Kafka header is the encoder's
+/// [`SchemaIdPlacement`](crate::SchemaIdPlacement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum Framing {
@@ -198,11 +191,35 @@ pub(crate) fn subject_resolution_cancelled(subject: &String) -> SchemaRegError {
     ))
 }
 
+/// The data-contract settings every encoder carries.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ContractPolicy {
+    pub(crate) rules: RulePolicy,
+    /// Properties selecting the version under
+    /// [`SchemaResolution::UseLatestWithMetadata`].
+    pub(crate) latest_metadata: Vec<(String, String)>,
+}
+
+impl ContractPolicy {
+    /// `build()`-time check: metadata selection needs at least one property.
+    pub(crate) fn validate(&self, resolution: SchemaResolution) -> Result<()> {
+        if resolution == SchemaResolution::UseLatestWithMetadata && self.latest_metadata.is_empty()
+        {
+            return Err(SchemaRegError::config(
+                "SchemaResolution::UseLatestWithMetadata needs at least one \
+                 latest_metadata(key, value) on the builder",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Resolve `subject` to the [`SchemaKey`] an encoder should frame with.
 ///
 /// Callers wrap this in their own bounded, coalescing cache; it performs the
 /// round-trips unconditionally.
 #[cfg(any(feature = "confluent", feature = "protobuf", test))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
     registry: &C,
     resolution: SchemaResolution,
@@ -211,6 +228,7 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
     schema: &str,
     schema_type: SchemaType,
     references: &[SchemaReference],
+    contract: &ContractPolicy,
 ) -> Result<SchemaKey> {
     resolve_subject_schema(
         registry,
@@ -220,6 +238,7 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
         schema,
         schema_type,
         references,
+        contract,
     )
     .await
     .map(|(key, _)| key)
@@ -229,6 +248,7 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
 /// schema under [`SchemaResolution::UseLatestVersion`] — the schema the frame
 /// names, which an encoder whose wire format is not self-describing (Avro)
 /// must serialise with.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
     registry: &C,
     resolution: SchemaResolution,
@@ -237,8 +257,11 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
     schema: &str,
     schema_type: SchemaType,
     references: &[SchemaReference],
+    contract: &ContractPolicy,
 ) -> Result<(SchemaKey, Option<Arc<Schema>>)> {
     let mut latest_schema = None;
+    // The schema the frame will name, for its data-contract rules.
+    let mut writer: Option<Arc<Schema>> = None;
     let mut resolved = match resolution {
         SchemaResolution::AutoRegister => ResolvedIdentity {
             id: Some(
@@ -253,10 +276,14 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
                 .lookup_schema(subject, schema, schema_type, references)
                 .await?
             {
-                Some(found) => ResolvedIdentity {
-                    id: found.id,
-                    guid: found.guid,
-                },
+                Some(found) => {
+                    let identity = ResolvedIdentity {
+                        id: found.id,
+                        guid: found.guid,
+                    };
+                    writer = Some(found);
+                    identity
+                }
                 None => {
                     return Err(SchemaRegError::api(
                         error_code::SCHEMA_NOT_FOUND,
@@ -270,8 +297,14 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
                 }
             }
         }
-        SchemaResolution::UseLatestVersion => {
-            let latest = registry.get_latest_schema(subject).await?;
+        SchemaResolution::UseLatestVersion | SchemaResolution::UseLatestWithMetadata => {
+            let latest = if resolution == SchemaResolution::UseLatestVersion {
+                registry.get_latest_schema(subject).await?
+            } else {
+                registry
+                    .get_latest_with_metadata(subject, &contract.latest_metadata)
+                    .await?
+            };
             if latest.schema_type != schema_type {
                 return Err(SchemaRegError::config(format!(
                     "latest schema is {}, expected {schema_type}",
@@ -291,6 +324,7 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
                 id: latest.id,
                 guid: latest.guid,
             };
+            writer = Some(Arc::clone(&latest));
             latest_schema = Some(latest);
             identity
         }
@@ -300,11 +334,21 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
     // only the numeric ID, so fetch the schema it names to learn the GUID. One
     // extra round-trip per subject, and served from cache when the encoder sits
     // behind `CachedSchemaRegistry`.
-    if framing == Framing::SchemaGuid
-        && resolved.guid.is_none()
-        && let Some(id) = resolved.id
-    {
-        resolved.guid = registry.get_schema_by_id(id).await?.guid;
+    //
+    // The same fetch reveals the registered version's data-contract rules, so
+    // it also runs whenever rules would be refused.
+    let needs_fetch = writer.is_none()
+        && ((framing == Framing::SchemaGuid && resolved.guid.is_none())
+            || contract.rules == RulePolicy::Refuse);
+    if needs_fetch && let Some(id) = resolved.id {
+        let fetched = registry.get_schema_by_id(id).await?;
+        resolved.guid = resolved.guid.or(fetched.guid);
+        writer = Some(fetched);
+    }
+    if let Some(writer) = &writer {
+        contract
+            .rules
+            .check(writer, Some(subject), Direction::Write)?;
     }
 
     Ok((framing.select(&resolved, subject)?, latest_schema))
@@ -382,7 +426,23 @@ mod tests {
     }
 
     async fn resolve(mock: &Mock, r: SchemaResolution, f: Framing) -> Result<SchemaKey> {
-        resolve_schema_key(mock, r, f, "orders-value", SCHEMA, SchemaType::Avro, &[]).await
+        // Ignore rules, so these tests count only identity round-trips; the
+        // rule fetch is tested on its own.
+        let contract = ContractPolicy {
+            rules: RulePolicy::Ignore,
+            ..ContractPolicy::default()
+        };
+        resolve_schema_key(
+            mock,
+            r,
+            f,
+            "orders-value",
+            SCHEMA,
+            SchemaType::Avro,
+            &[],
+            &contract,
+        )
+        .await
     }
 
     #[tokio::test]

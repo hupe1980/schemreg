@@ -159,7 +159,7 @@ mod avro_codec {
             ("note".into(), Value::String("hello".into())),
         ]);
         let framed = enc
-            .encode(value, "orders", EncodeTarget::Value)
+            .encode_value(value, "orders", EncodeTarget::Value, ())
             .await
             .unwrap();
 
@@ -179,18 +179,19 @@ mod avro_codec {
         let dec = AvroSchemaDecoder::new(Arc::clone(&reg));
 
         let framed = enc
-            .encode(
+            .encode_value(
                 Value::Record(vec![
                     ("id".into(), Value::Int(42)),
                     ("note".into(), Value::String("keep".into())),
                 ]),
                 "orders",
                 EncodeTarget::Value,
+                (),
             )
             .await
             .unwrap();
 
-        let Value::Record(fields) = dec.decode(framed).await.unwrap() else {
+        let Value::Record(fields) = dec.decode_value(framed).await.unwrap() else {
             panic!("expected a record");
         };
         let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
@@ -219,18 +220,19 @@ mod avro_codec {
             .expect("READER is valid Avro");
 
         let framed = enc
-            .encode(
+            .encode_value(
                 Value::Record(vec![
                     ("id".into(), Value::Int(9)),
                     ("note".into(), Value::String("dropped".into())),
                 ]),
                 "orders",
                 EncodeTarget::Value,
+                (),
             )
             .await
             .unwrap();
 
-        let Value::Record(fields) = dec.decode(framed).await.unwrap() else {
+        let Value::Record(fields) = dec.decode_value(framed).await.unwrap() else {
             panic!("expected a record");
         };
         let by_name: HashMap<&str, &Value> = fields.iter().map(|(n, v)| (n.as_str(), v)).collect();
@@ -277,18 +279,19 @@ mod avro_codec {
             .unwrap();
         let dec = AvroSchemaDecoder::builder()
             .registry(Arc::clone(&reg))
-            .max_cache_entries(1)
+            .cache_capacity(1)
             .build()
             .unwrap();
 
         let payload = enc
-            .encode(
+            .encode_value(
                 Value::Record(vec![
                     ("id".into(), Value::Int(1)),
                     ("note".into(), Value::String("x".into())),
                 ]),
                 "orders",
                 EncodeTarget::Value,
+                (),
             )
             .await
             .unwrap();
@@ -296,12 +299,14 @@ mod avro_codec {
         // Re-frame the same Avro body under three different schema IDs.
         let body = &payload[5..];
         for id in 1u32..=3 {
-            dec.decode(schemreg::encode_wire_format(id, body))
+            dec.decode_value(schemreg::encode_wire_format(id, body))
                 .await
                 .unwrap();
         }
         assert_eq!(dec.cache_len(), 1, "cache must not grow past its bound");
-        assert_eq!(reg.calls(), 3);
+        // One fetch by the encoder, which reads the registered version's
+        // data-contract rules after registering, and one per decoded ID.
+        assert_eq!(reg.calls(), 4);
 
         dec.clear_cache();
         assert_eq!(dec.cache_len(), 0);
@@ -322,7 +327,7 @@ mod avro_codec {
         for _ in 0..32 {
             let dec = Arc::clone(&dec);
             let framed = framed.clone();
-            handles.push(tokio::spawn(async move { dec.decode(framed).await }));
+            handles.push(tokio::spawn(async move { dec.decode_value(framed).await }));
         }
 
         reg.wait_started().await;
@@ -366,11 +371,16 @@ mod json_codec {
     #[tokio::test]
     async fn validating_decoder_cache_is_bounded() {
         let reg = Arc::new(MockRegistry::new((1..=3).map(schema_entry)));
-        let dec = JsonSchemaDecoder::with_validation(Arc::clone(&reg)).with_max_cache_entries(1);
+        let dec = JsonSchemaDecoder::builder()
+            .registry(Arc::clone(&reg))
+            .validate(true)
+            .cache_capacity(1)
+            .build()
+            .unwrap();
 
         for id in 1u32..=3 {
             let framed = schemreg::encode_wire_format(id, br#"{"id":1}"#);
-            dec.decode(framed).await.unwrap();
+            dec.decode::<serde_json::Value>(framed).await.unwrap();
         }
         assert_eq!(dec.cache_len(), 1, "validator cache must respect its bound");
         assert_eq!(reg.calls(), 3);
@@ -383,7 +393,7 @@ mod json_codec {
 
         for id in 1u32..=3 {
             let framed = schemreg::encode_wire_format(id, br#"{"id":1}"#);
-            dec.decode(framed).await.unwrap();
+            dec.decode::<serde_json::Value>(framed).await.unwrap();
         }
         assert_eq!(
             reg.calls(),
@@ -396,14 +406,22 @@ mod json_codec {
     #[tokio::test]
     async fn validating_decoder_coalesces_concurrent_cold_misses() {
         let reg = Arc::new(MockRegistry::gated([schema_entry(1)]));
-        let dec = Arc::new(JsonSchemaDecoder::with_validation(Arc::clone(&reg)));
+        let dec = Arc::new(
+            JsonSchemaDecoder::builder()
+                .registry(Arc::clone(&reg))
+                .validate(true)
+                .build()
+                .unwrap(),
+        );
 
         let framed = schemreg::encode_wire_format(1u32, br#"{"id":1}"#);
         let mut handles = Vec::new();
         for _ in 0..32 {
             let dec = Arc::clone(&dec);
             let framed = framed.clone();
-            handles.push(tokio::spawn(async move { dec.decode(framed).await }));
+            handles.push(tokio::spawn(async move {
+                dec.decode::<serde_json::Value>(framed).await
+            }));
         }
 
         reg.wait_started().await;
@@ -428,7 +446,7 @@ mod json_codec {
             .unwrap();
 
         let err = enc
-            .encode(&json!({"nope": 1}), "orders", EncodeTarget::Value)
+            .encode(&json!({"nope": 1}), "orders", EncodeTarget::Value, ())
             .await
             .unwrap_err();
         assert!(err.is_wire_format_error(), "{err}");

@@ -18,8 +18,8 @@ def check(label, *args):
         print(f"HOLD: {label} failed or timed out. Run {args[0]} {args[1]} locally for details.", flush=True)
 
 
-if subprocess.check_output(["cargo", "semver-checks", "--version"], text=True).strip() != "cargo-semver-checks 0.51.0":
-    raise SystemExit("HOLD: install cargo-semver-checks 0.51.0")
+if subprocess.check_output(["cargo", "semver-checks", "--version"], text=True).strip() != "cargo-semver-checks 0.52.0":
+    raise SystemExit("HOLD: install cargo-semver-checks 0.52.0")
 for features in ("", "avro", "json", "protobuf", "confluent", "apicurio", "glue", "all"):
     options = ["--all-features"] if features == "all" else ["--only-explicit-features"]
     if features and features != "all":

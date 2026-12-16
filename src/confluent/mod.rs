@@ -8,10 +8,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use base64::Engine as _;
 
+use crate::contract::{ContractMetadata, MAX_RULE_PARAM_BYTES, MAX_RULES, Rule, RuleSet};
 use crate::error::{Result, SchemaRegError};
 use crate::http::{
     HttpClient, HttpClientConfig, TlsSettings, is_loopback_host, normalize_url, percent_encode,
@@ -45,6 +48,10 @@ struct SchemaByIdResponse {
     subject: Option<String>,
     #[serde(default)]
     version: Option<SchemaVersion>,
+    #[serde(default)]
+    metadata: Option<MetadataJson>,
+    #[serde(rename = "ruleSet", default)]
+    rule_set: Option<RuleSetJson>,
 }
 
 /// `GET /subjects/{subject}/versions/{version}` and `POST /subjects/{subject}`.
@@ -59,6 +66,152 @@ struct SchemaBySubjectResponse {
     references: Option<Vec<ReferenceJson>>,
     #[serde(default)]
     guid: Option<SchemaGuid>,
+    #[serde(default)]
+    metadata: Option<MetadataJson>,
+    #[serde(rename = "ruleSet", default)]
+    rule_set: Option<RuleSetJson>,
+}
+
+/// Data-contract metadata, as the registry spells it.
+#[derive(Serialize, Deserialize, Default)]
+struct MetadataJson {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tags: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sensitive: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct RuleSetJson {
+    #[serde(rename = "domainRules", default, skip_serializing_if = "Vec::is_empty")]
+    domain_rules: Vec<RuleJson>,
+    #[serde(
+        rename = "migrationRules",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    migration_rules: Vec<RuleJson>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RuleJson {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doc: Option<String>,
+    kind: String,
+    mode: String,
+    #[serde(rename = "type")]
+    rule_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expr: Option<String>,
+    #[serde(rename = "onSuccess", default, skip_serializing_if = "Option::is_none")]
+    on_success: Option<String>,
+    #[serde(rename = "onFailure", default, skip_serializing_if = "Option::is_none")]
+    on_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disabled: bool,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl From<MetadataJson> for ContractMetadata {
+    fn from(m: MetadataJson) -> Self {
+        let mut out = ContractMetadata::with_properties(m.properties);
+        out.tags = m.tags;
+        out.sensitive = m.sensitive;
+        out
+    }
+}
+
+impl From<&ContractMetadata> for MetadataJson {
+    fn from(m: &ContractMetadata) -> Self {
+        Self {
+            tags: m.tags.clone(),
+            properties: m.properties.clone(),
+            sensitive: m.sensitive.clone(),
+        }
+    }
+}
+
+impl From<RuleJson> for Rule {
+    fn from(r: RuleJson) -> Self {
+        let mut rule = Rule::new(
+            r.name,
+            r.kind.as_str().into(),
+            r.mode.as_str().into(),
+            r.rule_type,
+        );
+        rule.doc = r.doc;
+        rule.tags = r.tags;
+        rule.params = r.params;
+        rule.expr = r.expr;
+        rule.on_success = r.on_success;
+        rule.on_failure = r.on_failure;
+        rule.disabled = r.disabled;
+        rule.extra =
+            (!r.extra.is_empty()).then(|| serde_json::Value::Object(r.extra).to_string().into());
+        rule
+    }
+}
+
+impl From<&Rule> for RuleJson {
+    fn from(r: &Rule) -> Self {
+        let extra = r
+            .extra
+            .as_deref()
+            .and_then(|e| serde_json::from_str(e).ok())
+            .unwrap_or_default();
+        Self {
+            name: r.name.clone(),
+            doc: r.doc.clone(),
+            kind: r.kind.as_str().to_owned(),
+            mode: r.mode.as_str().to_owned(),
+            rule_type: r.rule_type.clone(),
+            tags: r.tags.clone(),
+            params: r.params.clone(),
+            expr: r.expr.clone(),
+            on_success: r.on_success.clone(),
+            on_failure: r.on_failure.clone(),
+            disabled: r.disabled,
+            extra,
+        }
+    }
+}
+
+fn parse_rule_set(json: Option<RuleSetJson>) -> Result<Option<Arc<RuleSet>>> {
+    let Some(json) = json else { return Ok(None) };
+    if json.domain_rules.len() + json.migration_rules.len() > MAX_RULES {
+        return Err(SchemaRegError::wire_format(format!(
+            "the registry sent a rule set of more than {MAX_RULES} rules"
+        )));
+    }
+    let oversized = json
+        .domain_rules
+        .iter()
+        .chain(&json.migration_rules)
+        .flat_map(|r| r.params.values())
+        .any(|v| v.len() > MAX_RULE_PARAM_BYTES);
+    if oversized {
+        return Err(SchemaRegError::wire_format(format!(
+            "the registry sent a rule parameter of more than {MAX_RULE_PARAM_BYTES} bytes"
+        )));
+    }
+    let mut set = RuleSet::domain(json.domain_rules.into_iter().map(Rule::from));
+    set.migration_rules = json.migration_rules.into_iter().map(Rule::from).collect();
+    Ok((!set.domain_rules.is_empty() || !set.migration_rules.is_empty()).then(|| Arc::new(set)))
+}
+
+fn rule_set_json(set: &RuleSet) -> RuleSetJson {
+    RuleSetJson {
+        domain_rules: set.domain_rules.iter().map(RuleJson::from).collect(),
+        migration_rules: set.migration_rules.iter().map(RuleJson::from).collect(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -102,6 +255,10 @@ struct RegisterSchemaRequest<'a> {
     schema_type: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     references: Vec<ReferenceJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<MetadataJson>,
+    #[serde(rename = "ruleSet", skip_serializing_if = "Option::is_none")]
+    rule_set: Option<RuleSetJson>,
 }
 
 fn default_avro_type() -> String {
@@ -222,6 +379,8 @@ impl ConfluentSchemaRegistry {
             schema,
             schema_type: schema_type.as_str(),
             references: Self::to_reference_json(references),
+            metadata: None,
+            rule_set: None,
         };
         let body_bytes = serde_json::to_vec(&body).map_err(|e| {
             SchemaRegError::invalid_state(format!("failed to serialise request: {e}"))
@@ -389,6 +548,8 @@ impl ConfluentSchemaRegistry {
             schema,
             schema_type: schema_type.as_str(),
             references: Self::to_reference_json(references),
+            metadata: None,
+            rule_set: None,
         };
         let body_bytes = serde_json::to_vec(&body).map_err(|e| {
             SchemaRegError::invalid_state(format!("failed to serialise request: {e}"))
@@ -604,6 +765,8 @@ impl ConfluentSchemaRegistry {
             version: Some(body.version),
             subject: Some(Arc::from(body.subject.as_str())),
             references: Self::parse_references(body.references),
+            metadata: body.metadata.map(|m| Arc::new(m.into())),
+            rule_set: parse_rule_set(body.rule_set)?,
         })
     }
 
@@ -626,7 +789,50 @@ impl ConfluentSchemaRegistry {
             version: body.version,
             subject: body.subject.map(|s| Arc::from(s.as_str())),
             references: Self::parse_references(body.references),
+            metadata: body.metadata.map(|m| Arc::new(m.into())),
+            rule_set: parse_rule_set(body.rule_set)?,
         })
+    }
+}
+
+impl ConfluentSchemaRegistry {
+    /// Register a schema together with its data contract — metadata and
+    /// rules — returning its ID. A version whose content and contract are
+    /// identical to an existing one returns that version's ID.
+    ///
+    /// # Errors
+    ///
+    /// As [`register_schema`](SchemaRegistryClient::register_schema).
+    pub async fn register_schema_with_contract(
+        &self,
+        subject: &str,
+        schema: &str,
+        schema_type: SchemaType,
+        references: &[SchemaReference],
+        metadata: Option<&ContractMetadata>,
+        rule_set: Option<&RuleSet>,
+    ) -> Result<SchemaId> {
+        validate_subject(subject)?;
+        let mut url = format!(
+            "{}/subjects/{}/versions",
+            self.base_url,
+            percent_encode(subject)
+        );
+        if self.normalize {
+            url.push_str("?normalize=true");
+        }
+        let body = RegisterSchemaRequest {
+            schema,
+            schema_type: schema_type.as_str(),
+            references: Self::to_reference_json(references),
+            metadata: metadata.map(MetadataJson::from),
+            rule_set: rule_set.map(rule_set_json),
+        };
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| {
+            SchemaRegError::invalid_state(format!("failed to serialise request: {e}"))
+        })?;
+        let result: RegisterSchemaResponse = self.http_post(&url, &body_bytes).await?;
+        Ok(result.id)
     }
 }
 
@@ -711,31 +917,31 @@ impl SchemaRegistryClient for ConfluentSchemaRegistry {
         schema_type: SchemaType,
         references: &[SchemaReference],
     ) -> Result<SchemaId> {
+        self.register_schema_with_contract(subject, schema, schema_type, references, None, None)
+            .await
+    }
+
+    async fn get_latest_with_metadata(
+        &self,
+        subject: &str,
+        metadata: &[(String, String)],
+    ) -> Result<Arc<Schema>> {
         validate_subject(subject)?;
-        let refs = Self::to_reference_json(references);
-        let url = if self.normalize {
-            format!(
-                "{}/subjects/{}/versions?normalize=true",
-                self.base_url,
-                percent_encode(subject)
-            )
-        } else {
-            format!(
-                "{}/subjects/{}/versions",
-                self.base_url,
-                percent_encode(subject)
-            )
-        };
-        let body = RegisterSchemaRequest {
-            schema,
-            schema_type: schema_type.as_str(),
-            references: refs,
-        };
-        let body_bytes = serde_json::to_vec(&body).map_err(|e| {
-            SchemaRegError::invalid_state(format!("failed to serialise request: {e}"))
-        })?;
-        let result: RegisterSchemaResponse = self.http_post(&url, &body_bytes).await?;
-        Ok(result.id)
+        let mut url = format!(
+            "{}/subjects/{}/metadata",
+            self.base_url,
+            percent_encode(subject)
+        );
+        for (i, (key, value)) in metadata.iter().enumerate() {
+            url.push(if i == 0 { '?' } else { '&' });
+            url.push_str(&format!(
+                "key={}&value={}",
+                percent_encode(key),
+                percent_encode(value)
+            ));
+        }
+        let body: SchemaBySubjectResponse = self.http_get(&url).await?;
+        Self::schema_from_subject_response(body).map(Arc::new)
     }
 
     fn check_compatibility<'a>(

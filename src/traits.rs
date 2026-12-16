@@ -4,14 +4,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use bytes::Bytes;
-
 use crate::error::{Result, SchemaRegError};
 use crate::types::{
-    CompatibilityLevel, EncodeTarget, Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference,
-    SchemaType, SchemaVersion,
+    CompatibilityLevel, Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaType,
+    SchemaVersion,
 };
-use crate::wire::HeaderFramed;
 
 // ── The method list ───────────────────────────────────────────────────────
 //
@@ -34,6 +31,10 @@ macro_rules! with_registry_methods {
             get_schema_by_guid(guid: SchemaGuid) -> Arc<Schema>;
             get_schema_by_key(key: SchemaKey) -> Arc<Schema>;
             get_latest_schema(subject: &'a str) -> Arc<Schema>;
+            get_latest_with_metadata(
+                subject: &'a str,
+                metadata: &'a [(String, String)],
+            ) -> Arc<Schema>;
             get_schema_by_version(subject: &'a str, version: SchemaVersion) -> Arc<Schema>;
             lookup_schema(
                 subject: &'a str,
@@ -214,6 +215,23 @@ pub trait SchemaRegistryClient: Send + Sync {
         async {
             Err(SchemaRegError::not_supported(
                 "lookup_schema is not supported by this registry",
+            ))
+        }
+    }
+
+    /// The latest version of `subject` whose data-contract metadata has every
+    /// given property — e.g. `[("application.major.version", "2")]` — for
+    /// pinning a producer to a major version.
+    ///
+    /// Default: `Err(NotSupported)`.
+    fn get_latest_with_metadata<'a>(
+        &'a self,
+        _subject: &'a str,
+        _metadata: &'a [(String, String)],
+    ) -> impl Future<Output = Result<Arc<Schema>>> + Send + 'a {
+        async {
+            Err(SchemaRegError::not_supported(
+                "get_latest_with_metadata is not supported by this registry",
             ))
         }
     }
@@ -503,80 +521,6 @@ pub trait AnySchemaCache: Send + Sync {
         &'a self,
         ids: &'a [Self::Id],
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
-}
-
-// ── PayloadEncoder / PayloadDecoder ───────────────────────────────────────
-
-/// Adds schema framing to an **already-serialized** payload.
-///
-/// This is the framing layer, not the serialization layer: the payload arrives
-/// as `Bytes` that the caller has already encoded as Avro, Protobuf, or JSON,
-/// and the implementation resolves the subject, obtains a schema identifier,
-/// and prepends the wire prefix.
-///
-/// For serialization *and* framing in one step, use the format-specific codecs
-/// ([`AvroSchemaEncoder`](crate::avro::AvroSchemaEncoder),
-/// [`JsonSchemaEncoder`](crate::json::JsonSchemaEncoder),
-/// [`ProtobufSchemaEncoder`](crate::protobuf::ProtobufSchemaEncoder)) — they
-/// take a typed value rather than bytes and so cannot implement this trait.
-///
-/// Object-safe: share as `Arc<dyn PayloadEncoder>`.
-pub trait PayloadEncoder: Send + Sync {
-    /// Frame `payload`, returning wire-formatted bytes.
-    ///
-    /// `topic` is the target topic. `record_name` is required for the
-    /// `RecordName` and `TopicRecordName` subject strategies and ignored by
-    /// `TopicName`. `target` selects the key or value subject.
-    fn encode(
-        &self,
-        payload: Bytes,
-        topic: &str,
-        record_name: Option<&str>,
-        target: EncodeTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>>;
-
-    /// Frame `payload` with the identifier in a Kafka record header instead of
-    /// in the payload prefix — the placement Confluent Platform 8 introduced.
-    ///
-    /// The returned [`HeaderFramed`] carries the header name, the header value,
-    /// and an **unprefixed** payload. Write all three: a consumer that never
-    /// sees the header has nothing to look the schema up by.
-    ///
-    /// Defaults to [`SchemaRegError::not_supported`] so that an encoder which
-    /// only knows prefix framing stays a one-method implementation. That variant
-    /// is never [`is_retryable`](SchemaRegError::is_retryable), so a caller can
-    /// tell "this encoder cannot do that" from "the registry is down".
-    fn encode_with_header(
-        &self,
-        _payload: Bytes,
-        _topic: &str,
-        _record_name: Option<&str>,
-        _target: EncodeTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<HeaderFramed>> + Send + '_>> {
-        Box::pin(async {
-            Err(SchemaRegError::not_supported(
-                "header placement is not supported by this encoder",
-            ))
-        })
-    }
-}
-
-/// Strips schema framing, returning the payload bytes underneath.
-///
-/// The consumer-side counterpart to [`PayloadEncoder`]: it removes the wire
-/// prefix (and, for Protobuf, the message-index array) without deserializing
-/// the payload.
-///
-/// Object-safe: share as `Arc<dyn PayloadDecoder>`.
-pub trait PayloadDecoder: Send + Sync {
-    /// Unframe a record — prefix-framed, or carrying a schema-id header —
-    /// returning the raw inner bytes. `Bytes` converts with `.into()`.
-    fn decode(
-        &self,
-        record: crate::wire::WireRecord,
-        topic: &str,
-        target: EncodeTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>>;
 }
 
 #[cfg(test)]

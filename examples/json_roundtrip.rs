@@ -5,9 +5,8 @@
 //! cargo run --example json_roundtrip --features json
 //! ```
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -135,8 +134,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     println!("Encoding: {order:?}");
-    let framed: Bytes = encoder
-        .encode_ser(&order, "orders", EncodeTarget::Value)
+    let framed = encoder
+        .encode(&order, "orders", EncodeTarget::Value, ())
         .await?;
 
     let schema_id = u32::from_be_bytes([framed[1], framed[2], framed[3], framed[4]]);
@@ -150,10 +149,10 @@ async fn main() -> anyhow::Result<()> {
 
     println!("\nAttempting to encode an invalid value (price is negative)…");
     let bad_value = json!({"id": 1, "item": "Bad", "price": -1.0});
-    let result = encoder
-        .encode(&bad_value, "orders", EncodeTarget::Value)
-        .await;
-    match result {
+    match encoder
+        .encode(&bad_value, "orders", EncodeTarget::Value, ())
+        .await
+    {
         Err(e) => println!("  ✓ Correctly rejected: {e}"),
         Ok(_) => panic!("should have been rejected"),
     }
@@ -161,28 +160,30 @@ async fn main() -> anyhow::Result<()> {
     // ── 4. Decode ─────────────────────────────────────────────────────────
 
     let decoder = JsonSchemaDecoder::new(registry.clone());
-    let decoded: Order = decoder.decode_de(framed.clone()).await?;
+    let decoded: Order = decoder.decode(framed.clone()).await?;
     println!("\nDecoded:  {decoded:?}");
     assert_eq!(order, decoded, "round-trip must be lossless");
     println!("✓ Round-trip verified.");
 
     // ── 5. Decode to raw serde_json::Value ────────────────────────────────
 
-    let raw_value = decoder.decode(framed.clone()).await?;
+    let raw_value: Value = decoder.decode(framed.clone()).await?;
     println!("\nDecoded as Value: {raw_value}");
 
     // ── 6. Decode with validation enabled ────────────────────────────────
 
-    let strict_decoder = JsonSchemaDecoder::with_validation(registry.clone());
-    let validated: Order = strict_decoder.decode_de(framed.clone()).await?;
+    let strict_decoder = JsonSchemaDecoder::builder()
+        .registry(registry.clone())
+        .validate(true)
+        .build()?;
+    let validated: Order = strict_decoder.decode(framed).await?;
     assert_eq!(order, validated);
     println!("✓ Strict (validate-on-decode) round-trip verified.");
 
     // ── 7. Key subject ────────────────────────────────────────────────────
 
-    let key_value = json!({"id": 1001, "item": "Sprocket", "price": 4.99});
     let key_framed = encoder
-        .encode(&key_value, "orders", EncodeTarget::Key)
+        .encode(&order, "orders", EncodeTarget::Key, ())
         .await?;
     let key_schema_id =
         u32::from_be_bytes([key_framed[1], key_framed[2], key_framed[3], key_framed[4]]);

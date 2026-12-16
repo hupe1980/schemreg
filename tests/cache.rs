@@ -171,7 +171,7 @@ async fn bounded_cache_evicts_oldest() {
     // max_entries = 2
     let schemas: HashMap<_, _> = (1u32..=4).map(|id| (id, avro_schema(id))).collect();
     let mock = MockRegistry::with_schemas(schemas);
-    let cached = CachedSchemaRegistry::with_max_entries(mock, 2);
+    let cached = CachedSchemaRegistry::with_capacity(mock, 2);
 
     cached.get_schema_by_id(SchemaId::from(1u32)).await.unwrap();
     cached.get_schema_by_id(SchemaId::from(2u32)).await.unwrap();

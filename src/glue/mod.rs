@@ -49,6 +49,7 @@ use flate2::write::ZlibEncoder;
 #[cfg(feature = "glue")]
 use std::io::{Read, Write};
 
+use crate::cache::DEFAULT_CACHE_CAPACITY;
 use crate::cache_inner::InMemoryCache;
 use crate::error::{Result, SchemaRegError};
 use crate::traits::AnySchemaCache;
@@ -678,25 +679,23 @@ pub struct CachedGlueSchemaRegistry<C> {
     cache: InMemoryCache<GlueSchemaVersionId, GlueSchema>,
 }
 
-/// Default maximum number of cached Glue schema entries.
-pub const DEFAULT_MAX_GLUE_CACHE_ENTRIES: usize = 1000;
-
 impl<C: GlueSchemaRegistryClient> CachedGlueSchemaRegistry<C> {
     /// Wrap the given client with a bounded in-memory cache.
     ///
-    /// Defaults to [`DEFAULT_MAX_GLUE_CACHE_ENTRIES`] (1 000) entries,
+    /// Defaults to [`DEFAULT_CACHE_CAPACITY`] (1 000) entries,
     /// evicting the oldest entry on each insert once the limit is reached.
-    /// Use [`with_max_entries`](Self::with_max_entries) to override.
+    /// Use [`with_capacity`](Self::with_capacity) to override.
     pub fn new(inner: C) -> Self {
-        Self::with_max_entries(inner, DEFAULT_MAX_GLUE_CACHE_ENTRIES)
+        Self::with_capacity(inner, DEFAULT_CACHE_CAPACITY)
     }
 
     /// Wrap the given client with a bounded in-memory cache.
-    pub fn with_max_entries(inner: C, max_entries: usize) -> Self {
+    pub fn with_capacity(inner: C, max_entries: usize) -> Self {
         let max_entries = max_entries.max(1);
         Self {
             inner,
-            cache: InMemoryCache::new(Some(max_entries), glue_schema_lookup_cancelled_error),
+            cache: InMemoryCache::new(Some(max_entries), glue_schema_lookup_cancelled_error)
+                .named("glue.schema"),
         }
     }
 
@@ -708,6 +707,13 @@ impl<C: GlueSchemaRegistryClient> CachedGlueSchemaRegistry<C> {
     /// Number of schemas currently in the cache.
     pub fn cache_len(&self) -> usize {
         self.cache.len()
+    }
+
+    /// Hit, miss, eviction and fill counters of the schema-version cache; see
+    /// [`CacheStats`](crate::CacheStats).
+    #[must_use]
+    pub fn stats(&self) -> crate::CacheStats {
+        self.cache.stats()
     }
 
     /// Returns `true` if the cache contains no schemas.

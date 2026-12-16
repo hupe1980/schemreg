@@ -83,6 +83,10 @@ async fn defaulted_methods_return_not_supported_and_are_not_retryable() {
                 .err(),
         ),
         ("get_schema_by_guid", r.get_schema_by_guid(GUID).await.err()),
+        (
+            "get_latest_with_metadata",
+            r.get_latest_with_metadata("s", &[]).await.err(),
+        ),
         ("delete_subject", r.delete_subject("s", false).await.err()),
         (
             "delete_version",
@@ -217,6 +221,17 @@ impl SchemaRegistryClient for CountingRegistry {
         self.hit();
         Ok(Arc::new(Schema::new(key, SchemaType::Avro, r#""string""#)))
     }
+    async fn get_latest_with_metadata(
+        &self,
+        subject: &str,
+        _: &[(String, String)],
+    ) -> Result<Arc<Schema>> {
+        self.hit();
+        Ok(Arc::new(
+            Schema::new(SchemaId::from(1u32), SchemaType::Avro, r#""string""#)
+                .with_subject(subject, 1i32),
+        ))
+    }
     async fn lookup_schema(
         &self,
         subject: &str,
@@ -278,6 +293,10 @@ async fn exercise_all<C: SchemaRegistryClient>(c: &C, label: &str) {
     ok!("get_schema_by_id", c.get_schema_by_id(SchemaId::from(1u32)));
     ok!("get_latest_schema", c.get_latest_schema("s"));
     ok!(
+        "get_latest_with_metadata",
+        c.get_latest_with_metadata("s", &[("major".to_owned(), "2".to_owned())])
+    );
+    ok!(
         "get_schema_by_version",
         c.get_schema_by_version("s", SchemaVersion::new(1))
     );
@@ -317,7 +336,7 @@ async fn exercise_all<C: SchemaRegistryClient>(c: &C, label: &str) {
 ///
 /// Bump this together with the macro list in `src/traits.rs`: a wrapper that
 /// forgot to forward a new method shows up here as a count mismatch.
-const TRAIT_METHOD_COUNT: u32 = 15;
+const TRAIT_METHOD_COUNT: u32 = 16;
 
 #[tokio::test]
 async fn reference_wrapper_delegates_every_method() {
@@ -360,6 +379,9 @@ mod dyn_object_safety {
             .await
             .unwrap();
         DynSchemaRegistryClient::get_latest_schema(c, "s")
+            .await
+            .unwrap();
+        DynSchemaRegistryClient::get_latest_with_metadata(c, "s", &[])
             .await
             .unwrap();
         DynSchemaRegistryClient::get_schema_by_version(c, "s", SchemaVersion::new(1))
@@ -497,4 +519,84 @@ fn not_found_covers_the_confluent_code_range_only() {
     // and `lookup_schema` must still report `Ok(None)` for it.
     assert!(SchemaRegError::http(404, "x").is_not_found());
     assert!(!SchemaRegError::http(410, "x").is_not_found());
+}
+
+// ── Documented defaults and behaviour (the site's stability table) ─────────
+
+/// The defaults the documentation promises. Changing one is a breaking change
+/// and must fail here first.
+#[cfg(any(
+    feature = "confluent",
+    feature = "avro",
+    feature = "json",
+    feature = "protobuf"
+))]
+#[test]
+fn documented_defaults_are_pinned() {
+    use schemreg::{
+        DEFAULT_CACHE_CAPACITY, EncodeTarget, Framing, RulePolicy, SchemaIdPlacement,
+        SchemaResolution,
+    };
+    assert_eq!(SchemaResolution::default(), SchemaResolution::AutoRegister);
+    assert_eq!(Framing::default(), Framing::SchemaId);
+    assert_eq!(SchemaIdPlacement::default(), SchemaIdPlacement::Prefix);
+    assert_eq!(RulePolicy::default(), RulePolicy::Refuse);
+    assert_eq!(EncodeTarget::default(), EncodeTarget::Value);
+    assert_eq!(DEFAULT_CACHE_CAPACITY, 1_000);
+    assert!(SchemaResolution::AutoRegister.writes_to_registry());
+    assert!(!SchemaResolution::LookupOnly.writes_to_registry());
+    assert!(!SchemaResolution::UseLatestVersion.writes_to_registry());
+    assert!(!SchemaResolution::UseLatestWithMetadata.writes_to_registry());
+}
+
+/// Read-only modes never write; a cold synchronous call names what to prepare
+/// instead of reaching the registry.
+#[cfg(all(feature = "avro", feature = "testing"))]
+#[tokio::test]
+async fn lookup_never_writes_and_cold_calls_name_what_to_prepare() {
+    use schemreg::testing::InMemoryRegistry;
+    use schemreg::{AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, SchemaResolution};
+
+    let registry = InMemoryRegistry::builder()
+        .schema("orders-value", r#""string""#, SchemaType::Avro)
+        .read_only(true)
+        .build();
+    for resolution in [
+        SchemaResolution::LookupOnly,
+        SchemaResolution::UseLatestVersion,
+    ] {
+        let encoder = AvroSchemaEncoder::builder()
+            .registry(registry.clone())
+            .schema(r#""string""#)
+            .resolution(resolution)
+            .build()
+            .unwrap();
+
+        let cold = encoder
+            .try_encode("a", "orders", EncodeTarget::Value, ())
+            .unwrap_err();
+        assert_eq!(
+            cold.missing_subject(),
+            Some("orders-value"),
+            "{resolution:?}"
+        );
+
+        encoder
+            .prepare("orders", EncodeTarget::Value)
+            .await
+            .unwrap();
+        let bytes = encoder
+            .try_encode("a", "orders", EncodeTarget::Value, ())
+            .unwrap();
+
+        let decoder = AvroSchemaDecoder::new(registry.clone());
+        let key = decoder
+            .try_decode::<String>(bytes.clone())
+            .unwrap_err()
+            .missing_schema_key()
+            .expect("a cold decoder names the key");
+        decoder.prepare(key).await.unwrap();
+        assert_eq!(decoder.try_decode::<String>(bytes).unwrap(), "a");
+    }
+    assert_eq!(registry.counters().writes(), 0);
 }

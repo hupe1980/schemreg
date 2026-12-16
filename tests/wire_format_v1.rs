@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use schemreg::{
-    DetectedWireFormat, EncodeTarget, PayloadDecoder, Result, Schema, SchemaGuid, SchemaId,
-    SchemaKey, SchemaReference, SchemaRegistryClient, SchemaType, SchemaVersion, WireFormatDecoder,
+    DetectedWireFormat, EncodeTarget, Result, Schema, SchemaGuid, SchemaId, SchemaKey,
+    SchemaReference, SchemaRegistryClient, SchemaType, SchemaVersion, WireFormatDecoder,
     decode_protobuf_message_indexes, decode_schema_id_header, decode_wire_format,
     detect_wire_format, encode_protobuf_wire_format, encode_schema_id_header, encode_wire_format,
     schema_id_header_name,
@@ -238,10 +238,10 @@ async fn wire_format_decoder_strips_the_message_index_from_a_v1_frame() {
     assert_eq!(msg.protobuf_message_indexes, Some(vec![2]));
 }
 
-/// The object-safe `PayloadDecoder` view must unframe v1 as well as v0.
+/// The shared decoder must unframe v1 as well as v0.
 #[tokio::test]
-async fn payload_decoder_trait_handles_both_versions() {
-    let decoder: Arc<dyn PayloadDecoder> = Arc::new(WireFormatDecoder::confluent(GuidRegistry {
+async fn wire_format_decoder_handles_both_versions() {
+    let decoder = Arc::new(WireFormatDecoder::confluent(GuidRegistry {
         schema_type: SchemaType::Avro,
     }));
 
@@ -249,10 +249,10 @@ async fn payload_decoder_trait_handles_both_versions() {
         encode_wire_format(1u32, b"body"),
         encode_wire_format(guid(), b"body"),
     ] {
-        let payload = decoder
-            .decode(framed.into(), "orders", EncodeTarget::Value)
+        let msg = decoder
+            .decode(framed)
             .await
             .expect("both wire format versions must unframe");
-        assert_eq!(payload, Bytes::from_static(b"body"));
+        assert_eq!(msg.payload, Bytes::from_static(b"body"));
     }
 }

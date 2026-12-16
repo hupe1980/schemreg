@@ -102,7 +102,8 @@ mod confluent_encoder {
     use super::*;
     use bytes::Bytes;
     use schemreg::{
-        ConfluentSchemaEncoder, SchemaKey, decode_schema_id_header, decode_wire_format,
+        ConfluentSchemaEncoder, SchemaIdPlacement, SchemaKey, decode_schema_id_header,
+        decode_wire_format,
     };
 
     fn encoder(
@@ -110,11 +111,21 @@ mod confluent_encoder {
         resolution: SchemaResolution,
         framing: Framing,
     ) -> ConfluentSchemaEncoder<Arc<Counting>> {
+        placed_encoder(registry, resolution, framing, SchemaIdPlacement::Prefix)
+    }
+
+    fn placed_encoder(
+        registry: Arc<Counting>,
+        resolution: SchemaResolution,
+        framing: Framing,
+        placement: SchemaIdPlacement,
+    ) -> ConfluentSchemaEncoder<Arc<Counting>> {
         ConfluentSchemaEncoder::builder()
             .registry(registry)
             .schema(AVRO, SchemaType::Avro)
             .resolution(resolution)
             .framing(framing)
+            .placement(placement)
             .build()
             .expect("encoder builds")
     }
@@ -134,8 +145,8 @@ mod confluent_encoder {
             .encode(
                 Bytes::from_static(b"body"),
                 "orders",
-                None,
                 EncodeTarget::Value,
+                (),
             )
             .await
             .expect("encode succeeds");
@@ -159,14 +170,9 @@ mod confluent_encoder {
         );
 
         for _ in 0..5 {
-            enc.encode(
-                Bytes::from_static(b"x"),
-                "orders",
-                None,
-                EncodeTarget::Value,
-            )
-            .await
-            .expect("encode succeeds");
+            enc.encode(Bytes::from_static(b"x"), "orders", EncodeTarget::Value, ())
+                .await
+                .expect("encode succeeds");
         }
 
         assert_eq!(registry.registers.load(Ordering::SeqCst), 0);
@@ -192,12 +198,7 @@ mod confluent_encoder {
         );
 
         let err = enc
-            .encode(
-                Bytes::from_static(b"x"),
-                "orders",
-                None,
-                EncodeTarget::Value,
-            )
+            .encode(Bytes::from_static(b"x"), "orders", EncodeTarget::Value, ())
             .await
             .expect_err("an unregistered schema must fail");
         assert!(err.is_not_found(), "{err}");
@@ -217,12 +218,7 @@ mod confluent_encoder {
         );
 
         let framed = enc
-            .encode(
-                Bytes::from_static(b"x"),
-                "orders",
-                None,
-                EncodeTarget::Value,
-            )
+            .encode(Bytes::from_static(b"x"), "orders", EncodeTarget::Value, ())
             .await
             .expect("encode succeeds");
         assert_eq!(
@@ -233,14 +229,9 @@ mod confluent_encoder {
 
         // Invalidation is how a long-lived producer picks up a newer version.
         enc.invalidate_subject("orders-value");
-        enc.encode(
-            Bytes::from_static(b"x"),
-            "orders",
-            None,
-            EncodeTarget::Value,
-        )
-        .await
-        .expect("encode succeeds");
+        enc.encode(Bytes::from_static(b"x"), "orders", EncodeTarget::Value, ())
+            .await
+            .expect("encode succeeds");
         assert_eq!(registry.latests.load(Ordering::SeqCst), 2);
     }
 
@@ -257,8 +248,8 @@ mod confluent_encoder {
             .encode(
                 Bytes::from_static(b"body"),
                 "orders",
-                None,
                 EncodeTarget::Value,
+                (),
             )
             .await
             .expect("encode succeeds");
@@ -283,12 +274,7 @@ mod confluent_encoder {
         let enc = encoder(registry, SchemaResolution::LookupOnly, Framing::SchemaGuid);
 
         let err = enc
-            .encode(
-                Bytes::from_static(b"x"),
-                "orders",
-                None,
-                EncodeTarget::Value,
-            )
+            .encode(Bytes::from_static(b"x"), "orders", EncodeTarget::Value, ())
             .await
             .expect_err("v1 framing needs GUIDs");
         assert!(err.is_not_supported(), "{err}");
@@ -297,23 +283,30 @@ mod confluent_encoder {
     /// Header placement: the payload carries no prefix, and the header carries
     /// exactly the prefix it would have had.
     #[tokio::test]
-    async fn encode_with_header_moves_the_prefix_out_of_the_payload() {
+    async fn header_placement_moves_the_prefix_out_of_the_payload() {
         let registry = Arc::new(Counting::with_guids());
-        let enc = encoder(registry, SchemaResolution::LookupOnly, Framing::SchemaGuid);
+        let enc = placed_encoder(
+            registry,
+            SchemaResolution::LookupOnly,
+            Framing::SchemaGuid,
+            SchemaIdPlacement::Header,
+        );
 
-        let framed = enc
-            .encode_with_header(
+        let mut headers: Vec<(String, Bytes)> = Vec::new();
+        let payload = enc
+            .encode(
                 Bytes::from_static(b"body"),
                 "orders",
-                None,
                 EncodeTarget::Value,
+                &mut headers,
             )
             .await
             .expect("encode succeeds");
 
-        assert_eq!(framed.header_name, "__value_schema_id");
-        assert_eq!(&framed.payload[..], b"body", "the payload stays unframed");
-        let (key, indexes) = decode_schema_id_header(&framed.header_value).expect("decodes");
+        assert_eq!(headers.len(), 1, "exactly one schema-id header");
+        assert_eq!(headers[0].0, "__value_schema_id");
+        assert_eq!(&payload[..], b"body", "the payload stays unframed");
+        let (key, indexes) = decode_schema_id_header(&headers[0].1).expect("decodes");
         assert_eq!(key, SchemaKey::Guid(GUID));
         assert_eq!(indexes, None, "Avro carries no message-index array");
     }
@@ -321,17 +314,24 @@ mod confluent_encoder {
     #[tokio::test]
     async fn a_key_payload_uses_the_key_header_and_the_key_subject() {
         let registry = Arc::new(Counting::registered());
-        let enc = encoder(
+        let enc = placed_encoder(
             Arc::clone(&registry),
             SchemaResolution::LookupOnly,
             Framing::SchemaId,
+            SchemaIdPlacement::Header,
         );
 
-        let framed = enc
-            .encode_with_header(Bytes::from_static(b"k"), "orders", None, EncodeTarget::Key)
-            .await
-            .expect("encode succeeds");
-        assert_eq!(framed.header_name, "__key_schema_id");
+        let mut headers: Vec<(String, Bytes)> = Vec::new();
+        enc.encode(
+            Bytes::from_static(b"k"),
+            "orders",
+            EncodeTarget::Key,
+            &mut headers,
+        )
+        .await
+        .expect("encode succeeds");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "__key_schema_id");
         assert_eq!(enc.cached_schema_id("orders-key"), Some(SchemaId::new(22)));
     }
 }
@@ -342,7 +342,10 @@ mod confluent_encoder {
 mod avro_encoder {
     use super::*;
     use apache_avro::types::Value;
-    use schemreg::{AvroSchemaEncoder, SchemaKey, decode_schema_id_header, decode_wire_format};
+    use schemreg::{
+        AvroSchemaEncoder, SchemaIdPlacement, SchemaKey, decode_schema_id_header,
+        decode_wire_format,
+    };
 
     fn order() -> Value {
         Value::Record(vec![("id".to_string(), Value::String("o-1".into()))])
@@ -358,7 +361,7 @@ mod avro_encoder {
             .build()
             .expect("encoder builds");
 
-        enc.encode(order(), "orders", EncodeTarget::Value)
+        enc.encode_value(order(), "orders", EncodeTarget::Value, ())
             .await
             .expect("encode succeeds");
         assert_eq!(registry.registers.load(Ordering::SeqCst), 0);
@@ -381,11 +384,11 @@ mod avro_encoder {
         };
 
         let v0 = build(Framing::SchemaId)
-            .encode(order(), "orders", EncodeTarget::Value)
+            .encode_value(order(), "orders", EncodeTarget::Value, ())
             .await
             .expect("encode succeeds");
         let v1 = build(Framing::SchemaGuid)
-            .encode(order(), "orders", EncodeTarget::Value)
+            .encode_value(order(), "orders", EncodeTarget::Value, ())
             .await
             .expect("encode succeeds");
 
@@ -397,25 +400,29 @@ mod avro_encoder {
     }
 
     #[tokio::test]
-    async fn encode_with_header_round_trips_through_the_header_codec() {
+    async fn header_placement_round_trips_through_the_header_codec() {
         let registry = Arc::new(Counting::with_guids());
         let enc = AvroSchemaEncoder::builder()
             .registry(registry)
             .schema(AVRO)
             .resolution(SchemaResolution::LookupOnly)
             .framing(Framing::SchemaGuid)
+            .placement(SchemaIdPlacement::Header)
             .build()
             .expect("encoder builds");
 
-        let framed = enc
-            .encode_with_header(order(), "orders", EncodeTarget::Value)
+        let mut headers: Vec<(String, bytes::Bytes)> = Vec::new();
+        let payload = enc
+            .encode_value(order(), "orders", EncodeTarget::Value, &mut headers)
             .await
             .expect("encode succeeds");
 
-        let (key, _) = decode_schema_id_header(&framed.header_value).expect("decodes");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "__value_schema_id");
+        let (key, _) = decode_schema_id_header(&headers[0].1).expect("decodes");
         assert_eq!(key, SchemaKey::Guid(GUID));
         // The payload must be decodable as bare Avro — i.e. carry no prefix.
-        assert_ne!(framed.payload[0], 0x00);
+        assert_ne!(payload[0], 0x00);
     }
 }
 
@@ -442,6 +449,7 @@ mod json_encoder {
             &serde_json::json!({ "id": 1 }),
             "orders",
             EncodeTarget::Value,
+            (),
         )
         .await
         .expect("encode succeeds");
@@ -466,11 +474,11 @@ mod json_encoder {
         let value = serde_json::json!({ "id": 1 });
 
         let v0 = build(Framing::SchemaId)
-            .encode(&value, "orders", EncodeTarget::Value)
+            .encode(&value, "orders", EncodeTarget::Value, ())
             .await
             .expect("encodes");
         let v1 = build(Framing::SchemaGuid)
-            .encode(&value, "orders", EncodeTarget::Value)
+            .encode(&value, "orders", EncodeTarget::Value, ())
             .await
             .expect("encodes");
 
@@ -484,20 +492,28 @@ mod json_encoder {
     /// Validation must still run on the header path — it is the same encode,
     /// only the identifier moves.
     #[tokio::test]
-    async fn encode_with_header_still_validates() {
+    async fn header_placement_still_validates() {
         let registry = Arc::new(Counting::registered());
         let enc = JsonSchemaEncoder::builder()
             .registry(registry)
             .schema(r#"{"type":"object","required":["id"]}"#)
             .resolution(SchemaResolution::LookupOnly)
+            .placement(schemreg::SchemaIdPlacement::Header)
             .build()
             .expect("encoder builds");
 
+        let mut headers: Vec<(String, bytes::Bytes)> = Vec::new();
         let err = enc
-            .encode_with_header(&serde_json::json!({}), "orders", EncodeTarget::Value)
+            .encode(
+                &serde_json::json!({}),
+                "orders",
+                EncodeTarget::Value,
+                &mut headers,
+            )
             .await
             .expect_err("a value missing a required field must be rejected");
         assert!(err.is_wire_format_error(), "{err}");
+        assert!(headers.is_empty(), "a rejected value writes no header");
     }
 }
 
@@ -536,98 +552,56 @@ mod protobuf_encoder {
     /// The header form carries the message-index array too — without it a
     /// consumer knows the schema but not which message type it is.
     #[tokio::test]
-    async fn encode_with_header_carries_the_message_index() {
+    async fn header_placement_carries_the_message_index() {
         let registry = Arc::new(Counting::registered());
         let enc = ProtobufSchemaEncoder::builder()
             .registry(registry)
             .schema("syntax = \"proto3\";")
             .descriptor(descriptor())
             .resolution(SchemaResolution::LookupOnly)
+            .placement(schemreg::SchemaIdPlacement::Header)
             .build()
             .expect("encoder builds");
 
         // `test.Order` is the second top-level message, so its path is [1].
         assert_eq!(enc.message_indexes(), &[1]);
 
-        let framed = enc
-            .encode_with_header(&(), "orders", EncodeTarget::Value)
+        let mut headers: Vec<(String, bytes::Bytes)> = Vec::new();
+        enc.encode(&(), "orders", EncodeTarget::Value, &mut headers)
             .await
             .expect("encode succeeds");
 
-        let (key, indexes) = decode_schema_id_header(&framed.header_value).expect("decodes");
+        assert_eq!(headers.len(), 1);
+        let (key, indexes) = decode_schema_id_header(&headers[0].1).expect("decodes");
         assert_eq!(key, SchemaId::new(22));
         assert_eq!(indexes, Some(vec![1]));
     }
 }
 
-// ── Object-safe surface ───────────────────────────────────────────────────
+// ── Header placement ──────────────────────────────────────────────────────
 
-/// Header placement has to be reachable through `dyn PayloadEncoder`, or an
-/// application that erases its encoder is silently confined to prefix framing.
+/// Header placement without a header list (`()`) must be refused as a
+/// configuration error — and specifically not something a retry loop would
+/// spin on, nor a silent fallback to an unframed payload.
 #[cfg(feature = "confluent")]
 #[tokio::test]
-async fn header_framing_is_reachable_through_a_trait_object() {
+async fn header_placement_without_a_header_list_says_so() {
     use bytes::Bytes;
-    use schemreg::{ConfluentSchemaEncoder, PayloadEncoder, decode_schema_id_header};
+    use schemreg::{ConfluentSchemaEncoder, SchemaIdPlacement};
 
-    let erased: Arc<dyn PayloadEncoder> = Arc::new(
-        ConfluentSchemaEncoder::builder()
-            .registry(Arc::new(Counting::with_guids()))
-            .schema(AVRO, SchemaType::Avro)
-            .resolution(SchemaResolution::LookupOnly)
-            .framing(Framing::SchemaGuid)
-            .build()
-            .expect("encoder builds"),
-    );
+    let encoder = ConfluentSchemaEncoder::builder()
+        .registry(Arc::new(Counting::with_guids()))
+        .schema(AVRO, SchemaType::Avro)
+        .resolution(SchemaResolution::LookupOnly)
+        .placement(SchemaIdPlacement::Header)
+        .build()
+        .expect("encoder builds");
 
-    let record = erased
-        .encode_with_header(
-            Bytes::from_static(b"body"),
-            "orders",
-            None,
-            EncodeTarget::Value,
-        )
+    let err = encoder
+        .encode(Bytes::new(), "orders", EncodeTarget::Value, ())
         .await
-        .expect("encode succeeds");
-
-    assert_eq!(record.header_name, "__value_schema_id");
-    assert_eq!(&record.payload[..], b"body");
-    assert_eq!(
-        decode_schema_id_header(&record.header_value)
-            .expect("decodes")
-            .0,
-        schemreg::SchemaKey::Guid(GUID)
-    );
-}
-
-/// An encoder that only knows prefix framing must answer `NotSupported` — and
-/// specifically not something a retry loop would spin on.
-#[cfg(feature = "confluent")]
-#[tokio::test]
-async fn an_encoder_without_header_support_says_so() {
-    use bytes::Bytes;
-    use schemreg::{PayloadEncoder, Result as SrResult};
-    use std::future::Future;
-    use std::pin::Pin;
-
-    struct PrefixOnly;
-    impl PayloadEncoder for PrefixOnly {
-        fn encode(
-            &self,
-            payload: Bytes,
-            _: &str,
-            _: Option<&str>,
-            _: EncodeTarget,
-        ) -> Pin<Box<dyn Future<Output = SrResult<bytes::Bytes>> + Send + '_>> {
-            Box::pin(async move { Ok(payload) })
-        }
-    }
-
-    let err = PrefixOnly
-        .encode_with_header(Bytes::new(), "orders", None, EncodeTarget::Value)
-        .await
-        .expect_err("the default must not silently drop the header");
-    assert!(err.is_not_supported(), "{err}");
+        .expect_err("the header must not be silently dropped");
+    assert!(err.is_config_error(), "{err}");
     assert!(!err.is_retryable(), "{err}");
 }
 
@@ -711,13 +685,13 @@ mod latest_avro {
     async fn the_payload_is_written_with_the_latest_schema() {
         let registry = Latest::new(LATEST);
         let framed = encoder(&registry)
-            .encode(local_value(), "orders", EncodeTarget::Value)
+            .encode_value(local_value(), "orders", EncodeTarget::Value, ())
             .await
             .unwrap();
         assert_eq!(&framed[..5], &[0, 0, 0, 0, 2]);
 
         let decoded = AvroSchemaDecoder::new(registry)
-            .decode(framed)
+            .decode_value(framed)
             .await
             .unwrap();
         assert_eq!(
@@ -736,7 +710,7 @@ mod latest_avro {
     async fn a_value_the_latest_schema_cannot_hold_is_an_encode_error() {
         let registry = Latest::new(UNREACHABLE);
         let err = encoder(&registry)
-            .encode(local_value(), "orders", EncodeTarget::Value)
+            .encode_value(local_value(), "orders", EncodeTarget::Value, ())
             .await
             .unwrap_err();
         assert!(err.is_wire_format_error(), "{err}");
@@ -749,7 +723,7 @@ mod latest_avro {
     async fn an_identical_latest_schema_changes_nothing() {
         let registry = Latest::new(LOCAL);
         let framed = encoder(&registry)
-            .encode(local_value(), "orders", EncodeTarget::Value)
+            .encode_value(local_value(), "orders", EncodeTarget::Value, ())
             .await
             .unwrap();
         assert_eq!(&framed[5..], &[2, 6]);
@@ -759,7 +733,10 @@ mod latest_avro {
 #[cfg(feature = "json")]
 mod latest_json {
     use super::*;
-    use schemreg::{JsonSchemaDecoder, JsonSchemaEncoder, SchemaRegError, WireRecord};
+    use bytes::Bytes;
+    use schemreg::{
+        JsonSchemaDecoder, JsonSchemaEncoder, SchemaIdPlacement, SchemaRegError, WireRecord,
+    };
     use serde_json::json;
 
     const LOCAL: &str = r#"{"type":"object","required":["id"]}"#;
@@ -795,12 +772,22 @@ mod latest_json {
     }
 
     fn encoder(r: Arc<Latest>, framing: Framing, validate: bool) -> JsonSchemaEncoder<Arc<Latest>> {
+        placed_encoder(r, framing, validate, SchemaIdPlacement::Prefix)
+    }
+
+    fn placed_encoder(
+        r: Arc<Latest>,
+        framing: Framing,
+        validate: bool,
+        placement: SchemaIdPlacement,
+    ) -> JsonSchemaEncoder<Arc<Latest>> {
         JsonSchemaEncoder::builder()
             .registry(r)
             .schema(LOCAL)
             .resolution(SchemaResolution::UseLatestVersion)
             .framing(framing)
-            .validate_on_encode(validate)
+            .placement(placement)
+            .validate(validate)
             .build()
             .unwrap()
     }
@@ -814,54 +801,59 @@ mod latest_json {
             ));
             let enc = encoder(r.clone(), framing, true);
             enc.prepare("orders", TARGET).await?;
+            let hdr = placed_encoder(r.clone(), framing, true, SchemaIdPlacement::Header);
+            hdr.prepare("orders", TARGET).await?;
             for invalid in [
                 json!({"id":"private-marker"}),
                 json!({"sku":"private-marker"}),
             ] {
+                let mut headers: Vec<(String, Bytes)> = Vec::new();
                 for err in [
-                    enc.encode(&invalid, "orders", TARGET).await.unwrap_err(),
-                    enc.encode_with_header(&invalid, "orders", TARGET)
+                    enc.encode(&invalid, "orders", TARGET, ())
                         .await
                         .unwrap_err(),
-                    enc.try_encode(&invalid, "orders", TARGET).unwrap_err(),
-                    enc.try_encode_with_header(&invalid, "orders", TARGET)
-                        .unwrap_err(),
-                    enc.encode_ser(&invalid, "orders", TARGET)
+                    hdr.encode(&invalid, "orders", TARGET, &mut headers)
                         .await
                         .unwrap_err(),
-                    enc.encode_ser_with_header(&invalid, "orders", TARGET)
-                        .await
-                        .unwrap_err(),
-                    enc.try_encode_ser(&invalid, "orders", TARGET).unwrap_err(),
-                    enc.try_encode_ser_with_header(&invalid, "orders", TARGET)
+                    enc.try_encode(&invalid, "orders", TARGET, ()).unwrap_err(),
+                    hdr.try_encode(&invalid, "orders", TARGET, &mut headers)
                         .unwrap_err(),
                 ] {
                     assert!(err.is_wire_format_error() && !err.is_retryable());
                     assert!(!err.to_string().contains("private-marker"));
                 }
+                assert!(headers.is_empty(), "a rejected value writes no header");
             }
             let valid = json!({"id":1,"sku":"A"});
-            let dec = JsonSchemaDecoder::with_validation(r.clone());
+            let dec = JsonSchemaDecoder::builder()
+                .registry(r.clone())
+                .validate(true)
+                .build()?;
             assert_eq!(
-                dec.decode(enc.try_encode(&valid, "orders", TARGET)?)
+                dec.decode::<serde_json::Value>(enc.try_encode(&valid, "orders", TARGET, ())?)
                     .await?,
                 valid
             );
-            let h = enc.try_encode_with_header(&valid, "orders", TARGET)?;
+            let mut headers: Vec<(String, Bytes)> = Vec::new();
+            let payload = hdr.try_encode(&valid, "orders", TARGET, &mut headers)?;
             assert_eq!(
-                dec.decode(WireRecord::new(h.payload).with_schema_id_header(h.header_value))
-                    .await?,
+                dec.decode::<serde_json::Value>(WireRecord::from_headers(
+                    TARGET, payload, &headers
+                ))
+                .await?,
                 valid
             );
-            assert_eq!(r.1.load(Ordering::SeqCst), 1);
+            // One latest-version lookup per encoder: the prefix and the
+            // header encoder each resolve the subject once.
+            assert_eq!(r.1.load(Ordering::SeqCst), 2);
             enc.invalidate_subject("orders-value");
             assert!(
-                enc.try_encode(&valid, "orders", TARGET)
+                enc.try_encode(&valid, "orders", TARGET, ())
                     .unwrap_err()
                     .is_not_cached()
             );
             encoder(r, framing, false)
-                .encode(&json!({}), "orders", TARGET)
+                .encode(&json!({}), "orders", TARGET, ())
                 .await?;
         }
         Ok(())

@@ -38,9 +38,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     use bytes::Bytes;
     use schemreg::{
-        CachedSchemaRegistry, Schema, SchemaId, SchemaReference, SchemaRegistryClient, SchemaType,
-        SubjectNameStrategy, confluent::ConfluentSchemaEncoder, decoder::WireFormatDecoder,
-        error::SchemaRegError,
+        CachedSchemaRegistry, EncodeTarget, Schema, SchemaId, SchemaReference,
+        SchemaRegistryClient, SchemaType, SubjectNameStrategy, confluent::ConfluentSchemaEncoder,
+        decoder::WireFormatDecoder, error::SchemaRegError,
     };
 
     init_tracing();
@@ -110,11 +110,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // ── 2. Wrap with cache ────────────────────────────────────────────────
+    // ── 2. Wrap with a shared cache ────────────────────────────────────────────────
 
-    let cached = CachedSchemaRegistry::new(StubRegistry::default());
+    let cached = Arc::new(CachedSchemaRegistry::new(StubRegistry::default()));
 
-    // ── 3. Wrap cache in Arc, build encoder and decoder ───────────────────
+    // ── 3. Build encoder and decoder ───────────────────
 
     const AVRO_ORDER_SCHEMA: &str = r#"{
         "type": "record",
@@ -127,8 +127,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ]
     }"#;
 
-    let cached = std::sync::Arc::new(cached);
-
     let encoder = ConfluentSchemaEncoder::builder()
         .registry(&*cached)
         .schema(AVRO_ORDER_SCHEMA, SchemaType::Avro)
@@ -137,7 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // WireFormatDecoder fetches schema metadata from the same cache so it can
     // correctly strip Protobuf message-index arrays and populate schema_metadata.
-    let decoder = WireFormatDecoder::confluent(std::sync::Arc::clone(&cached));
+    let decoder = WireFormatDecoder::confluent(Arc::clone(&cached));
 
     let topic = "orders";
     // Tiny synthetic Avro binary: UTF-8 string "order-1"
@@ -151,12 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let framed = encoder
-        .encode(
-            raw_payload.clone(),
-            topic,
-            None,
-            schemreg::EncodeTarget::Value,
-        )
+        .encode(raw_payload.clone(), topic, EncodeTarget::Value, ())
         .await?;
     let schema_id = u32::from_be_bytes([framed[1], framed[2], framed[3], framed[4]]);
     println!(
@@ -183,12 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 7. Second encode reuses cached schema ID ──────────────────────────
 
     let framed2 = encoder
-        .encode(
-            raw_payload.clone(),
-            topic,
-            None,
-            schemreg::EncodeTarget::Value,
-        )
+        .encode(raw_payload.clone(), topic, EncodeTarget::Value, ())
         .await?;
     assert_eq!(framed, framed2, "same schema ID must be reused");
     println!("Schema ID cached - no extra registry call.");

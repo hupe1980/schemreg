@@ -9,7 +9,9 @@ use prost_reflect::prost_types::{
 };
 use schemreg::{
     AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, JsonSchemaDecoder, JsonSchemaEncoder,
-    ProtobufSchemaDecoder, ProtobufSchemaEncoder, SchemaResolution, SchemaType,
+    ProtobufSchemaDecoder, ProtobufSchemaEncoder,
+    SchemaIdPlacement::{Header, Prefix},
+    SchemaResolution, SchemaType,
 };
 use std::hint::black_box;
 use std::sync::{Arc, atomic::Ordering};
@@ -17,6 +19,9 @@ use support::Registry;
 
 const VALUE: EncodeTarget = EncodeTarget::Value;
 const TOPIC: &str = "orders";
+/// A record's header list. The header benches reuse one: each encode replaces
+/// the schema-id header, so the list never grows.
+type Headers = Vec<(String, bytes::Bytes)>;
 
 fn bench(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -49,38 +54,49 @@ fn bench(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
         for validate in [true, false] {
             let r = Arc::new(Registry::new(SchemaType::Json, json));
-            let enc = JsonSchemaEncoder::builder()
+            let build = |placement| {
+                JsonSchemaEncoder::builder()
+                    .registry(r.clone())
+                    .schema(json)
+                    .resolution(SchemaResolution::LookupOnly)
+                    .validate(validate)
+                    .placement(placement)
+                    .build()
+                    .unwrap()
+            };
+            let (enc, header_enc) = (build(Prefix), build(Header));
+            let dec = JsonSchemaDecoder::builder()
                 .registry(r.clone())
-                .schema(json)
-                .resolution(SchemaResolution::LookupOnly)
-                .validate_on_encode(validate)
+                .validate(validate)
                 .build()
                 .unwrap();
-            let dec = if validate {
-                JsonSchemaDecoder::with_validation(r.clone())
-            } else {
-                JsonSchemaDecoder::new(r.clone())
-            };
             let value = serde_json::json!(text);
-            let frame = rt.block_on(enc.encode(&value, TOPIC, VALUE)).unwrap();
-            assert_eq!(rt.block_on(dec.decode(frame.clone())).unwrap(), value);
+            let frame = rt.block_on(enc.encode(&value, TOPIC, VALUE, ())).unwrap();
+            let decoded: serde_json::Value = rt.block_on(dec.decode(frame.clone())).unwrap();
+            assert_eq!(decoded, value);
+            rt.block_on(header_enc.prepare(TOPIC, VALUE)).unwrap();
+            let mut headers = Headers::new();
             let calls = r.reads.load(Ordering::Relaxed);
             let label = if validate { "json" } else { "json_unchecked" };
             group.bench_function(format!("{label}/prepared"), |b| {
-                b.iter(|| enc.try_encode(black_box(&value), TOPIC, VALUE).unwrap())
+                b.iter(|| enc.try_encode(black_box(&value), TOPIC, VALUE, ()).unwrap())
             });
             group.bench_function(format!("{label}/header"), |b| {
                 b.iter(|| {
-                    enc.try_encode_with_header(black_box(&value), TOPIC, VALUE)
+                    header_enc
+                        .try_encode(black_box(&value), TOPIC, VALUE, &mut headers)
                         .unwrap()
                 })
             });
             group.bench_function(format!("{label}/async"), |b| {
-                b.to_async(&rt)
-                    .iter(|| async { enc.encode(black_box(&value), TOPIC, VALUE).await.unwrap() })
+                b.to_async(&rt).iter(|| async {
+                    enc.encode(black_box(&value), TOPIC, VALUE, ())
+                        .await
+                        .unwrap()
+                })
             });
             group.bench_function(format!("{label}/decode"), |b| {
-                b.iter(|| dec.try_decode(frame.clone()).unwrap())
+                b.iter(|| dec.try_decode::<serde_json::Value>(frame.clone()).unwrap())
             });
             assert_eq!(r.reads.load(Ordering::Relaxed), calls);
             if size == 1024 {
@@ -93,37 +109,44 @@ fn bench(c: &mut Criterion) {
             }
         }
         let r = Arc::new(Registry::new(SchemaType::Avro, avro));
-        let enc = AvroSchemaEncoder::builder()
-            .registry(r.clone())
-            .schema(avro)
-            .resolution(SchemaResolution::LookupOnly)
-            .build()
-            .unwrap();
+        let build = |placement| {
+            AvroSchemaEncoder::builder()
+                .registry(r.clone())
+                .schema(avro)
+                .resolution(SchemaResolution::LookupOnly)
+                .placement(placement)
+                .build()
+                .unwrap()
+        };
+        let (enc, header_enc) = (build(Prefix), build(Header));
         let dec = AvroSchemaDecoder::new(r.clone());
-        let frame = rt.block_on(enc.encode_ser(&text, TOPIC, VALUE)).unwrap();
+        let frame = rt.block_on(enc.encode(&text, TOPIC, VALUE, ())).unwrap();
         assert_eq!(
-            rt.block_on(dec.decode_de::<String>(frame.clone())).unwrap(),
+            rt.block_on(dec.decode::<String>(frame.clone())).unwrap(),
             text
         );
+        rt.block_on(header_enc.prepare(TOPIC, VALUE)).unwrap();
+        let mut headers = Headers::new();
         let calls = r.reads.load(Ordering::Relaxed);
         group.bench_function("avro/prepared", |b| {
-            b.iter(|| enc.try_encode_ser(black_box(&text), TOPIC, VALUE).unwrap())
+            b.iter(|| enc.try_encode(black_box(&text), TOPIC, VALUE, ()).unwrap())
         });
         group.bench_function("avro/header", |b| {
             b.iter(|| {
-                enc.try_encode_ser_with_header(black_box(&text), TOPIC, VALUE)
+                header_enc
+                    .try_encode(black_box(&text), TOPIC, VALUE, &mut headers)
                     .unwrap()
             })
         });
         group.bench_function("avro/async", |b| {
             b.to_async(&rt).iter(|| async {
-                enc.encode_ser(black_box(&text), TOPIC, VALUE)
+                enc.encode(black_box(&text), TOPIC, VALUE, ())
                     .await
                     .unwrap()
             })
         });
         group.bench_function("avro/decode", |b| {
-            b.iter(|| dec.try_decode_de::<String>(frame.clone()).unwrap())
+            b.iter(|| dec.try_decode::<String>(frame.clone()).unwrap())
         });
         assert_eq!(r.reads.load(Ordering::Relaxed), calls);
         if size == 1024 {
@@ -136,29 +159,39 @@ fn bench(c: &mut Criterion) {
         }
 
         let r = Arc::new(Registry::new(SchemaType::Protobuf, proto));
-        let enc = ProtobufSchemaEncoder::builder()
-            .registry(r.clone())
-            .schema(proto)
-            .descriptor(pool.get_message_by_name("Text").unwrap())
-            .resolution(SchemaResolution::LookupOnly)
-            .build()
-            .unwrap();
+        let build = |placement| {
+            ProtobufSchemaEncoder::builder()
+                .registry(r.clone())
+                .schema(proto)
+                .descriptor(pool.get_message_by_name("Text").unwrap())
+                .resolution(SchemaResolution::LookupOnly)
+                .placement(placement)
+                .build()
+                .unwrap()
+        };
+        let (enc, header_enc) = (build(Prefix), build(Header));
         let dec = ProtobufSchemaDecoder::new(r.clone());
-        let frame = rt.block_on(enc.encode(&text, TOPIC, VALUE)).unwrap();
+        let frame = rt.block_on(enc.encode(&text, TOPIC, VALUE, ())).unwrap();
+        rt.block_on(header_enc.prepare(TOPIC, VALUE)).unwrap();
+        let mut headers = Headers::new();
         assert_eq!(dec.decode::<String>(frame.clone()).unwrap(), text);
         let calls = r.reads.load(Ordering::Relaxed);
         group.bench_function("protobuf/prepared", |b| {
-            b.iter(|| enc.try_encode(black_box(&text), TOPIC, VALUE).unwrap())
+            b.iter(|| enc.try_encode(black_box(&text), TOPIC, VALUE, ()).unwrap())
         });
         group.bench_function("protobuf/header", |b| {
             b.iter(|| {
-                enc.try_encode_with_header(black_box(&text), TOPIC, VALUE)
+                header_enc
+                    .try_encode(black_box(&text), TOPIC, VALUE, &mut headers)
                     .unwrap()
             })
         });
         group.bench_function("protobuf/async", |b| {
-            b.to_async(&rt)
-                .iter(|| async { enc.encode(black_box(&text), TOPIC, VALUE).await.unwrap() })
+            b.to_async(&rt).iter(|| async {
+                enc.encode(black_box(&text), TOPIC, VALUE, ())
+                    .await
+                    .unwrap()
+            })
         });
         group.bench_function("protobuf/decode", |b| {
             b.iter(|| dec.decode::<String>(frame.clone()).unwrap())

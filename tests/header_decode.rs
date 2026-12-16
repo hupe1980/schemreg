@@ -1,6 +1,5 @@
-//! Header-first decoding: every codec, the framing-only decoder and the
-//! object-safe trait read a schema-id header before falling back to the
-//! payload prefix — the order Confluent's own deserializers use.
+//! Header-first decoding: every codec and the framing-only decoder read a
+//! schema-id header before falling back to the payload prefix — the order Confluent's own deserializers use.
 #![cfg(all(feature = "avro", feature = "json", feature = "protobuf"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -12,11 +11,11 @@ use prost_reflect::DescriptorPool;
 use prost_reflect::prost::Message;
 use prost_reflect::prost_types::Timestamp;
 use schemreg::{
-    AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, HeaderFramed, JsonSchemaDecoder,
-    JsonSchemaEncoder, PayloadDecoder, ProtobufSchemaDecoder, ProtobufSchemaEncoder, Result,
-    Schema, SchemaGuid, SchemaId, SchemaIdPlacement, SchemaReference, SchemaRegError,
-    SchemaRegistryClient, SchemaType, SchemaVersion, WireFormatDecoder, WireRecord,
-    encode_protobuf_wire_format, encode_wire_format,
+    AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, JsonSchemaDecoder, JsonSchemaEncoder,
+    ProtobufSchemaDecoder, ProtobufSchemaEncoder, Result, Schema, SchemaGuid, SchemaId,
+    SchemaIdPlacement, SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaType,
+    SchemaVersion, WireFormatDecoder, WireRecord, encode_protobuf_wire_format,
+    encode_schema_id_header, encode_wire_format,
 };
 use serde_json::json;
 
@@ -75,6 +74,8 @@ impl SchemaRegistryClient for Registry {
     }
 }
 
+type Headers = Vec<(String, Bytes)>;
+
 fn order() -> AvroValue {
     AvroValue::Record(vec![
         ("id".into(), AvroValue::String("o-1".into())),
@@ -89,12 +90,7 @@ fn placements(bare: &Bytes, indexes: Option<&[u32]>) -> Vec<(&'static str, WireR
         None => encode_wire_format(key, bare),
     };
     let header = |key: schemreg::SchemaKey| {
-        WireRecord::from(HeaderFramed::new(
-            EncodeTarget::Value,
-            key,
-            indexes,
-            bare.clone(),
-        ))
+        WireRecord::new(bare.clone()).with_schema_id_header(encode_schema_id_header(key, indexes))
     };
     vec![
         ("prefix v0", prefixed(SchemaId::new(ID).into()).into()),
@@ -108,23 +104,55 @@ fn placements(bare: &Bytes, indexes: Option<&[u32]>) -> Vec<(&'static str, WireR
 
 #[test]
 fn from_headers_takes_the_last_header_for_the_requested_side() {
-    let headers = [
+    let headers: Headers = [
         ("__value_schema_id", &b"first"[..]),
         ("__key_schema_id", &b"key"[..]),
         ("traceparent", &b"00-abc"[..]),
         ("__value_schema_id", &b"last"[..]),
-    ];
-    let value = WireRecord::from_headers(EncodeTarget::Value, Bytes::new(), headers);
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), Bytes::copy_from_slice(value)))
+    .collect();
+    let value = WireRecord::from_headers(EncodeTarget::Value, Bytes::new(), &headers);
     assert_eq!(
         value.schema_id_header().unwrap(),
         &Bytes::from_static(b"last")
     );
 
-    let key = WireRecord::from_headers(EncodeTarget::Key, Bytes::new(), headers);
+    let key = WireRecord::from_headers(EncodeTarget::Key, Bytes::new(), &headers);
     assert_eq!(key.schema_id_header().unwrap(), &Bytes::from_static(b"key"));
 
-    let none = WireRecord::from_headers(EncodeTarget::Value, Bytes::new(), [("other", b"x")]);
+    let other: Headers = vec![("other".to_owned(), Bytes::from_static(b"x"))];
+    let none = WireRecord::from_headers(EncodeTarget::Value, Bytes::new(), &other);
     assert_eq!(none.placement(), SchemaIdPlacement::Prefix);
+}
+
+#[test]
+fn from_header_iter_agrees_with_from_headers_including_null_values() {
+    type Pairs = Vec<(&'static str, Option<&'static [u8]>)>;
+    let cases: [Pairs; 3] = [
+        vec![
+            ("__value_schema_id", Some(b"a")),
+            ("__value_schema_id", Some(b"b")),
+        ],
+        // A null last occurrence hides the earlier one, in both forms.
+        vec![
+            ("__value_schema_id", Some(b"a")),
+            ("__value_schema_id", None),
+        ],
+        vec![("traceparent", Some(b"t"))],
+    ];
+    for pairs in cases {
+        let owned: Vec<(String, Option<Bytes>)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(Bytes::copy_from_slice)))
+            .collect();
+        assert_eq!(
+            WireRecord::from_header_iter(EncodeTarget::Value, Bytes::new(), pairs.iter().copied()),
+            WireRecord::from_headers(EncodeTarget::Value, Bytes::new(), &owned),
+            "{pairs:?}"
+        );
+    }
 }
 
 // ── Codecs ────────────────────────────────────────────────────────────────
@@ -135,17 +163,22 @@ async fn avro_decodes_every_placement() {
     let encoder = AvroSchemaEncoder::builder()
         .registry(Arc::clone(&registry))
         .schema(AVRO_ORDER)
+        .placement(SchemaIdPlacement::Header)
         .build()
         .unwrap();
+    let mut headers = Headers::new();
     let bare = encoder
-        .encode_with_header(order(), "orders", EncodeTarget::Value)
+        .encode_value(order(), "orders", EncodeTarget::Value, &mut headers)
         .await
-        .unwrap()
-        .payload;
+        .unwrap();
 
     let decoder = AvroSchemaDecoder::new(registry);
     for (name, record) in placements(&bare, None) {
-        assert_eq!(decoder.decode(record).await.unwrap(), order(), "{name}");
+        assert_eq!(
+            decoder.decode_value(record).await.unwrap(),
+            order(),
+            "{name}"
+        );
     }
 }
 
@@ -153,10 +186,14 @@ async fn avro_decodes_every_placement() {
 async fn json_decodes_every_placement_and_still_validates() {
     let registry = Registry::new(SchemaType::Json, JSON_ORDER);
     let bare = Bytes::from(serde_json::to_vec(&json!({"id": "o-1"})).unwrap());
-    let decoder = JsonSchemaDecoder::with_validation(registry);
+    let decoder = JsonSchemaDecoder::builder()
+        .registry(registry)
+        .validate(true)
+        .build()
+        .unwrap();
     for (name, record) in placements(&bare, None) {
         assert_eq!(
-            decoder.decode(record).await.unwrap(),
+            decoder.decode::<serde_json::Value>(record).await.unwrap(),
             json!({"id": "o-1"}),
             "{name}"
         );
@@ -165,7 +202,7 @@ async fn json_decodes_every_placement_and_still_validates() {
     // Header mode is not a way around validation.
     let invalid = Bytes::from_static(br#"{"id": 1}"#);
     let record = WireRecord::new(invalid).with_schema_id_header(encode_wire_format(ID, b""));
-    assert!(decoder.decode(record).await.is_err());
+    assert!(decoder.decode::<serde_json::Value>(record).await.is_err());
 }
 
 #[tokio::test]
@@ -195,16 +232,19 @@ async fn the_expected_type_check_applies_to_a_header_supplied_path() {
     let timestamp = DescriptorPool::global()
         .get_message_by_name("google.protobuf.Timestamp")
         .unwrap();
-    let decoder = ProtobufSchemaDecoder::new(registry)
-        .with_expected_descriptor(&timestamp)
+    let decoder = ProtobufSchemaDecoder::builder()
+        .registry(registry)
+        .expected_descriptor(timestamp)
+        .build()
         .unwrap();
 
-    let wrong_type = HeaderFramed::new(EncodeTarget::Value, ID, Some(&[1, 0]), Bytes::new());
+    let wrong_type = WireRecord::new(Bytes::new())
+        .with_schema_id_header(encode_schema_id_header(ID, Some(&[1, 0])));
     let err = decoder.unframe(wrong_type).unwrap_err();
     assert!(err.to_string().contains("different message type"), "{err}");
 }
 
-// ── Framing-only decode and the trait ─────────────────────────────────────
+// ── Framing-only decode ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn a_header_wins_over_whatever_the_payload_starts_with() {
@@ -224,49 +264,61 @@ async fn a_header_wins_over_whatever_the_payload_starts_with() {
 }
 
 #[tokio::test]
-async fn dyn_payload_decoder_unframes_both_placements_to_the_same_bytes() {
+async fn wire_format_decoder_unframes_every_placement_to_the_same_bytes() {
     let registry = Registry::new(SchemaType::Protobuf, "syntax = \"proto3\";");
-    let decoder: Arc<dyn PayloadDecoder> = Arc::new(WireFormatDecoder::confluent(registry));
+    let decoder = WireFormatDecoder::confluent(registry);
     let bare = Bytes::from_static(b"\x08\x05");
 
     for (name, record) in placements(&bare, Some(&[0])) {
-        let inner = decoder
-            .decode(record, "orders", EncodeTarget::Value)
-            .await
-            .unwrap();
-        assert_eq!(inner, bare, "{name}");
+        let decoded = decoder.decode(record).await.unwrap();
+        assert_eq!(decoded.payload, bare, "{name}");
+        assert_eq!(decoded.protobuf_message_indexes, Some(vec![0]), "{name}");
     }
 }
 
 // ── Round trip through the crate's own types ──────────────────────────────
 
 #[tokio::test]
-async fn encode_with_header_round_trips_through_every_decoder() {
+async fn header_placement_round_trips_through_every_decoder() {
+    let target = EncodeTarget::Value;
     let avro = Registry::new(SchemaType::Avro, AVRO_ORDER);
-    let framed = AvroSchemaEncoder::builder()
+    let mut headers = Headers::new();
+    let payload = AvroSchemaEncoder::builder()
         .registry(Arc::clone(&avro))
         .schema(AVRO_ORDER)
+        .placement(SchemaIdPlacement::Header)
         .build()
         .unwrap()
-        .encode_with_header(order(), "orders", EncodeTarget::Value)
+        .encode_value(order(), "orders", target, &mut headers)
         .await
         .unwrap();
+    let record = WireRecord::from_headers(target, payload, &headers);
+    assert_eq!(record.placement(), SchemaIdPlacement::Header);
     assert_eq!(
-        AvroSchemaDecoder::new(avro).decode(framed).await.unwrap(),
+        AvroSchemaDecoder::new(avro)
+            .decode_value(record)
+            .await
+            .unwrap(),
         order()
     );
 
     let jsonr = Registry::new(SchemaType::Json, JSON_ORDER);
-    let framed = JsonSchemaEncoder::builder()
+    let mut headers = Headers::new();
+    let payload = JsonSchemaEncoder::builder()
         .registry(Arc::clone(&jsonr))
         .schema(JSON_ORDER)
+        .placement(SchemaIdPlacement::Header)
         .build()
         .unwrap()
-        .encode_with_header(&json!({"id": "o-1"}), "orders", EncodeTarget::Value)
+        .encode(&json!({"id": "o-1"}), "orders", target, &mut headers)
         .await
         .unwrap();
+    let record = WireRecord::from_headers(target, payload, &headers);
     assert_eq!(
-        JsonSchemaDecoder::new(jsonr).decode(framed).await.unwrap(),
+        JsonSchemaDecoder::new(jsonr)
+            .decode::<serde_json::Value>(record)
+            .await
+            .unwrap(),
         json!({"id": "o-1"})
     );
 
@@ -274,23 +326,27 @@ async fn encode_with_header_round_trips_through_every_decoder() {
     let timestamp = DescriptorPool::global()
         .get_message_by_name("google.protobuf.Timestamp")
         .unwrap();
-    let framed = ProtobufSchemaEncoder::builder()
+    let mut headers = Headers::new();
+    let payload = ProtobufSchemaEncoder::builder()
         .registry(Arc::clone(&proto))
         .schema("syntax = \"proto3\";")
         .descriptor(timestamp)
+        .placement(SchemaIdPlacement::Header)
         .build()
         .unwrap()
-        .encode_with_header(
+        .encode(
             &Timestamp {
                 seconds: 9,
                 nanos: 0,
             },
             "ts",
-            EncodeTarget::Value,
+            target,
+            &mut headers,
         )
         .await
         .unwrap();
-    let ts: Timestamp = ProtobufSchemaDecoder::new(proto).decode(framed).unwrap();
+    let record = WireRecord::from_headers(target, payload, &headers);
+    let ts: Timestamp = ProtobufSchemaDecoder::new(proto).decode(record).unwrap();
     assert_eq!(ts.seconds, 9);
 }
 
@@ -299,14 +355,10 @@ async fn encode_with_header_round_trips_through_every_decoder() {
 #[tokio::test]
 async fn a_message_index_array_in_an_avro_header_is_refused() {
     let registry = Registry::new(SchemaType::Avro, AVRO_ORDER);
-    let record = WireRecord::from(HeaderFramed::new(
-        EncodeTarget::Value,
-        ID,
-        Some(&[0]),
-        Bytes::new(),
-    ));
+    let record = WireRecord::new(Bytes::new())
+        .with_schema_id_header(encode_schema_id_header(ID, Some(&[0])));
     let err = AvroSchemaDecoder::new(registry)
-        .decode(record)
+        .decode_value(record)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("only a Protobuf record"), "{err}");
@@ -333,6 +385,6 @@ async fn malformed_header_values_are_errors_never_panics() {
         &[0x01; 9][..],
     ] {
         let record = WireRecord::new(Bytes::new()).with_schema_id_header(value);
-        assert!(decoder.decode(record).await.is_err(), "{value:?}");
+        assert!(decoder.decode_value(record).await.is_err(), "{value:?}");
     }
 }

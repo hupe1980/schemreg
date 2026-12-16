@@ -103,8 +103,10 @@ pub struct CachedSchemaRegistry<C> {
     guid_cache: InMemoryCache<SchemaGuid, Schema>,
 }
 
-/// Default maximum number of cached schema entries, matching the Java client default.
-pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1000;
+/// Default bound on every bounded cache in the crate — the registry caches, the
+/// encoders' subject caches and the decoders' parsed-schema caches — matching
+/// the Java client's default.
+pub const DEFAULT_CACHE_CAPACITY: usize = 1000;
 
 /// Both identifier caches' invalidation counters at one instant.
 #[derive(Clone, Copy)]
@@ -125,18 +127,20 @@ impl<C: SchemaRegistryClient> CachedSchemaRegistry<C> {
     /// Defaults to a maximum of 1,000 entries, evicting the oldest entry on
     /// each insert once the limit is reached.
     pub fn new(inner: C) -> Self {
-        Self::with_max_entries(inner, DEFAULT_MAX_CACHE_ENTRIES)
+        Self::with_capacity(inner, DEFAULT_CACHE_CAPACITY)
     }
 
     /// Wrap the given client with a bounded in-memory cache.
     ///
     /// When the cache reaches `max_entries`, the oldest inserted schema ID is evicted.
-    pub fn with_max_entries(inner: C, max_entries: usize) -> Self {
+    pub fn with_capacity(inner: C, max_entries: usize) -> Self {
         let max_entries = max_entries.max(1);
         Self {
             inner,
-            cache: InMemoryCache::new(Some(max_entries), schema_lookup_cancelled_error),
-            guid_cache: InMemoryCache::new(Some(max_entries), guid_lookup_cancelled_error),
+            cache: InMemoryCache::new(Some(max_entries), schema_lookup_cancelled_error)
+                .named("registry.id"),
+            guid_cache: InMemoryCache::new(Some(max_entries), guid_lookup_cancelled_error)
+                .named("registry.guid"),
         }
     }
 
@@ -189,9 +193,23 @@ impl<C: SchemaRegistryClient> CachedSchemaRegistry<C> {
         self.cache.len()
     }
 
+    /// Hit, miss, eviction and fill counters of the schema-ID cache; see
+    /// [`CacheStats`](crate::CacheStats).
+    #[must_use]
+    pub fn stats(&self) -> crate::CacheStats {
+        self.cache.stats()
+    }
+
     /// Number of schemas cached by GUID (wire format v1).
     pub fn guid_cache_len(&self) -> usize {
         self.guid_cache.len()
+    }
+
+    /// Hit, miss, eviction and fill counters of the schema-GUID cache; see
+    /// [`CacheStats`](crate::CacheStats).
+    #[must_use]
+    pub fn guid_stats(&self) -> crate::CacheStats {
+        self.guid_cache.stats()
     }
 
     /// Returns `true` if no schema is cached under either identifier.
@@ -440,6 +458,20 @@ impl<C: SchemaRegistryClient> SchemaRegistryClient for CachedSchemaRegistry<C> {
 
     async fn get_latest_schema(&self, subject: &str) -> Result<Arc<Schema>> {
         self.get_latest_schema(subject).await
+    }
+
+    async fn get_latest_with_metadata(
+        &self,
+        subject: &str,
+        metadata: &[(String, String)],
+    ) -> Result<Arc<Schema>> {
+        let at = self.generations();
+        let schema = self
+            .inner
+            .get_latest_with_metadata(subject, metadata)
+            .await?;
+        self.populate(&schema, at);
+        Ok(schema)
     }
 
     async fn get_schema_by_version(
@@ -905,8 +937,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_with_max_entries_evicts_oldest_entry() {
-        let cached = CachedSchemaRegistry::with_max_entries(MockRegistry::new(), 1);
+    async fn test_cache_with_capacity_evicts_oldest_entry() {
+        let cached = CachedSchemaRegistry::with_capacity(MockRegistry::new(), 1);
         ok(cached.get_schema_by_id(SchemaId::from(1u32)).await);
         ok(cached.get_schema_by_id(SchemaId::from(2u32)).await);
         assert_eq!(cached.cache_len(), 1);
@@ -917,8 +949,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_with_max_entries() {
-        let cached = CachedSchemaRegistry::with_max_entries(MockRegistry::new(), 100);
+    async fn test_cache_with_capacity() {
+        let cached = CachedSchemaRegistry::with_capacity(MockRegistry::new(), 100);
         assert_eq!(cached.cache_len(), 0);
         ok(cached.get_schema_by_id(SchemaId::from(1u32)).await);
         assert_eq!(cached.cache_len(), 1);

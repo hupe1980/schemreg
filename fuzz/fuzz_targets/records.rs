@@ -21,7 +21,11 @@ fn codecs(bytes: &[u8]) {
         d
     });
     static JSON: LazyLock<JsonSchemaDecoder<Registry>> = LazyLock::new(|| {
-        let d = JsonSchemaDecoder::with_validation(Registry::new(SchemaType::Json, "{}"));
+        let d = JsonSchemaDecoder::builder()
+            .registry(Registry::new(SchemaType::Json, "{}"))
+            .validate(true)
+            .build()
+            .unwrap();
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -32,20 +36,18 @@ fn codecs(bytes: &[u8]) {
     static PROTO: LazyLock<ProtobufSchemaDecoder<Registry>> =
         LazyLock::new(|| ProtobufSchemaDecoder::new(Registry::new(SchemaType::Protobuf, "")));
     let payload = encode_wire_format(42u32, bytes);
-    let _ = AVRO.try_decode(payload.clone());
-    let _ = JSON.try_decode(payload.clone());
+    let _ = AVRO.try_decode_value(payload.clone());
+    let _ = JSON.try_decode::<serde_json::Value>(payload.clone());
     let _ = PROTO.decode::<String>(payload);
     let header = encode_schema_id_header(42u32, None);
-    let record = WireRecord::from_headers(
-        EncodeTarget::Value,
-        bytes.to_vec(),
-        [
-            ("__value_schema_id", header.as_ref()),
-            ("__value_schema_id", bytes),
-        ],
-    );
-    let _ = AVRO.try_decode(record.clone());
-    let _ = JSON.try_decode(record.clone());
+    // The fuzzed header comes last, so it is the one decoders honour.
+    let headers: Vec<(String, Vec<u8>)> = vec![
+        ("__value_schema_id".into(), header.to_vec()),
+        ("__value_schema_id".into(), bytes.to_vec()),
+    ];
+    let record = WireRecord::from_headers(EncodeTarget::Value, bytes.to_vec(), &headers);
+    let _ = AVRO.try_decode_value(record.clone());
+    let _ = JSON.try_decode::<serde_json::Value>(record.clone());
     let _ = PROTO.decode::<String>(record);
 }
 

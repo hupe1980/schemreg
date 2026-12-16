@@ -75,7 +75,7 @@ identifier in a *header* (below). Every current Confluent deserializer reads a
 v1 prefix, but a consumer older than Confluent Platform 8 (or `confluent-kafka`
 2.10.1) does not. Prefer header placement when you want GUIDs on the wire.
 
-### Which version to emit
+### Which wire format version should I emit?
 
 The **producer** chooses. `encode_wire_format` follows the identifier you hand
 it: a `u32` or `SchemaId` emits v0, a `SchemaGuid` emits v1. Consumers must
@@ -137,25 +137,26 @@ use bytes::Bytes;
 use schemreg::{EncodeTarget, SchemaIdPlacement, WireRecord, encode_schema_id_header};
 
 let header = encode_schema_id_header(7u32, None);
-let headers = [("traceparent", Bytes::from_static(b"00-ab")), ("__value_schema_id", header)];
+let headers: Vec<(String, Bytes)> = vec![
+    ("traceparent".into(), Bytes::from_static(b"00-ab")),
+    ("__value_schema_id".into(), header),
+];
 
-let record = WireRecord::from_headers(EncodeTarget::Value, Bytes::from_static(b"avro"), headers);
+let record = WireRecord::from_headers(EncodeTarget::Value, Bytes::from_static(b"avro"), &headers);
 assert_eq!(record.placement(), SchemaIdPlacement::Header);
-// decoder.decode(record).await? — any codec, WireFormatDecoder, or dyn PayloadDecoder
+// decoder.decode(record).await? — any codec or WireFormatDecoder
 ```
 
 ### From a codec, not by hand
 
-The functions above are the low-level seam. Every encoder in the crate has an
-`encode_with_header` method that produces all three pieces at once, so the
-header value and the payload cannot drift apart:
+The functions above are the low-level seam. Configure an encoder with
+`.placement(SchemaIdPlacement::Header)` and pass the record's headers to
+`encode`; the encoder writes the header and returns the unframed payload, so
+the two cannot drift apart:
 
 ```rust,ignore
-let record = encoder.encode_with_header(value, "orders", EncodeTarget::Value).await?;
-
-record.header_name;    // "__value_schema_id"
-record.header_value;   // the prefix bytes
-record.payload;        // serialised, and unframed
+let payload = encoder.encode(&value, "orders", EncodeTarget::Value, &mut headers).await?;
+// headers: any stale __value_schema_id removed, exactly one fresh one added
 ```
 
 Which identifier lands in the header follows the encoder's
@@ -163,8 +164,12 @@ Which identifier lands in the header follows the encoder's
 GUID, so `Framing::SchemaGuid` is the interoperable choice; an ID is accepted so
 that header placement also works against a registry that has no GUIDs.
 
-Write **both** the header and the payload. With no prefix in the payload, a
+Send **both** the headers and the payload. With no prefix in the payload, a
 consumer that never sees the header has nothing to look the schema up by.
+
+A prefix-placement encoder removes that side's schema-ID header from the
+headers it is given. A forwarded header from an upstream record would
+otherwise win over the new prefix on the consumer.
 
 ---
 
@@ -244,8 +249,10 @@ A Protobuf payload does not identify its own type. Decoding an `Invoice` as an
 it explicitly:
 
 ```rust,ignore
-let decoder = ProtobufSchemaDecoder::new(registry)
-    .with_expected_descriptor(&Order::default().descriptor())?;
+let decoder = ProtobufSchemaDecoder::builder()
+    .registry(registry)
+    .expected_descriptor(Order::default().descriptor())
+    .build()?;
 ```
 
 ---

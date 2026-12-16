@@ -95,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let side = EncodeTarget::Value;
     encoder.prepare("orders", side).await?;
-    let bytes = encoder.try_encode_ser(&"ready", "orders", side)?;
+    let bytes = encoder.try_encode(&"ready", "orders", side, ())?;
     println!("Encoded {} bytes", bytes.len());
     Ok(())
 }
@@ -152,11 +152,15 @@ Every example in the repository runs without a live registry, against an
 in-memory stub, and all of them are executed in CI:
 
 ```sh
+cargo run --example first_record           --features avro
 cargo run --example schema_resolution      --features confluent
+cargo run --example confluent_encode_decode
 cargo run --example schema_guid_and_headers
 cargo run --example protobuf_wire_format
 cargo run --example avro_roundtrip         --features avro
+cargo run --example avro_references        --features avro
 cargo run --example json_roundtrip         --features json
+cargo run --example protobuf_roundtrip     --features protobuf
 cargo run --example glue_roundtrip         --features glue
 cargo run --example apicurio_roundtrip     --features apicurio
 cargo run --example custom_backend

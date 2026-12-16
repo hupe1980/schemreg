@@ -32,9 +32,7 @@ placement and message shape with the reference serializer, writes the
 fixtures, fails if they differ from the committed file, and runs the Rust
 assertions.
 
-CI regenerates the fixtures on every run and fails if the committed file drifts —
-so a change in the reference implementation's framing is caught immediately
-rather than at the next interop incident.
+CI regenerates the fixtures on every run and fails if the committed file drifts.
 
 ## Notes
 

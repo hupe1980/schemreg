@@ -291,7 +291,7 @@ async fn framed_order(registry: &Arc<RefRegistry>, schema: &str, deps: &[&str]) 
         .dependencies(deps.to_vec())
         .build()
         .expect("the encoder builds")
-        .encode(order_value(), "orders", EncodeTarget::Value)
+        .encode_value(order_value(), "orders", EncodeTarget::Value, ())
         .await
         .expect("encoding succeeds")
 }
@@ -346,12 +346,15 @@ async fn decoding_resolves_a_transitive_reference_closure() {
         .expect("the encoder builds once dependencies are supplied");
 
     let framed = encoder
-        .encode(order_value(), "orders", EncodeTarget::Value)
+        .encode_value(order_value(), "orders", EncodeTarget::Value, ())
         .await
         .expect("encoding succeeds");
 
     let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
-    let decoded = decoder.decode(framed).await.expect("decoding succeeds");
+    let decoded = decoder
+        .decode_value(framed)
+        .await
+        .expect("decoding succeeds");
 
     let Value::Record(fields) = decoded else {
         unreachable!("the writer schema is a record")
@@ -373,12 +376,12 @@ async fn a_diamond_dependency_is_fetched_once_per_subject() {
         .build()
         .expect("encoder builds");
     let framed = encoder
-        .encode(order_value(), "orders", EncodeTarget::Value)
+        .encode_value(order_value(), "orders", EncodeTarget::Value, ())
         .await
         .expect("encoding succeeds");
 
     AvroSchemaDecoder::new(Arc::clone(&registry))
-        .decode(framed)
+        .decode_value(framed)
         .await
         .expect("decoding succeeds");
 
@@ -402,14 +405,14 @@ async fn the_closure_is_walked_once_per_schema_id() {
         .build()
         .expect("encoder builds");
     let framed = encoder
-        .encode(order_value(), "orders", EncodeTarget::Value)
+        .encode_value(order_value(), "orders", EncodeTarget::Value, ())
         .await
         .expect("encoding succeeds");
 
     let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
     for _ in 0..5 {
         decoder
-            .decode(framed.clone())
+            .decode_value(framed.clone())
             .await
             .expect("decoding succeeds");
     }
@@ -439,7 +442,7 @@ async fn a_reference_cycle_terminates_with_an_error() {
     // a cyclic schema, which is itself the point.
     let framed = schemreg::encode_wire_format(1u32, b"");
     let err = AvroSchemaDecoder::new(Arc::clone(&registry))
-        .decode(framed)
+        .decode_value(framed)
         .await
         .expect_err("a cyclic reference graph must not hang or overflow");
 
@@ -480,7 +483,7 @@ async fn dependencies_may_be_listed_in_any_order() {
             .dependencies(deps)
             .build()
             .expect("encoder builds in either order")
-            .encode(order_value(), "orders", EncodeTarget::Value)
+            .encode_value(order_value(), "orders", EncodeTarget::Value, ())
             .await
             .expect("and encodes in either order")
     };
@@ -552,12 +555,12 @@ async fn a_self_referential_schema_is_not_a_cycle() {
         .expect("a self-reference needs no dependencies");
 
     let framed = encoder
-        .encode(node_value(), "nodes", EncodeTarget::Value)
+        .encode_value(node_value(), "nodes", EncodeTarget::Value, ())
         .await
         .expect("encoding a recursive value succeeds");
 
     let decoded = AvroSchemaDecoder::new(Arc::clone(&registry))
-        .decode(framed)
+        .decode_value(framed)
         .await
         .expect("decoding a recursive value succeeds");
     assert_eq!(decoded, node_value());
@@ -596,19 +599,20 @@ async fn one_type_registered_under_two_subjects_is_not_a_collision() {
         .dependencies([ADDRESS])
         .build()
         .expect("one copy of Address is enough locally")
-        .encode(
+        .encode_value(
             Value::Record(vec![
                 ("here".into(), address_value("London")),
                 ("there".into(), address_value("Oslo")),
             ]),
             "pairs",
             EncodeTarget::Value,
+            (),
         )
         .await
         .expect("encoding succeeds");
 
     AvroSchemaDecoder::new(Arc::clone(&registry))
-        .decode(framed)
+        .decode_value(framed)
         .await
         .expect("the closure carries Address twice and must collapse it");
 }
@@ -679,7 +683,7 @@ async fn the_decoder_handles_a_guid_framed_record() {
         .expect("serialisation succeeds");
 
     let decoded = AvroSchemaDecoder::new(GuidOnly)
-        .decode(schemreg::encode_wire_format(guid, &body))
+        .decode_value(schemreg::encode_wire_format(guid, &body))
         .await
         .expect("a GUID-framed Avro record must decode");
 
@@ -707,7 +711,12 @@ async fn a_reader_schema_may_reference_other_schemas() {
         .build()
         .expect("a reader schema may name types defined elsewhere");
 
-    assert_resolved_to_reader(&decoder.decode(framed).await.expect("decoding succeeds"));
+    assert_resolved_to_reader(
+        &decoder
+            .decode_value(framed)
+            .await
+            .expect("decoding succeeds"),
+    );
 }
 
 /// A referencing writer resolved against a self-contained reader. The writer's
@@ -723,7 +732,12 @@ async fn a_referencing_writer_resolves_to_a_self_contained_reader() {
         .build()
         .expect("a self-contained reader needs no dependencies");
 
-    assert_resolved_to_reader(&decoder.decode(framed).await.expect("decoding succeeds"));
+    assert_resolved_to_reader(
+        &decoder
+            .decode_value(framed)
+            .await
+            .expect("decoding succeeds"),
+    );
 }
 
 /// The mirror image, where the writer contributes no name table at all.
@@ -748,7 +762,12 @@ async fn a_self_contained_writer_resolves_to_a_referencing_reader() {
         .build()
         .expect("the reader's dependencies are its own");
 
-    assert_resolved_to_reader(&decoder.decode(framed).await.expect("decoding succeeds"));
+    assert_resolved_to_reader(
+        &decoder
+            .decode_value(framed)
+            .await
+            .expect("decoding succeeds"),
+    );
 }
 
 /// A schema with no dependencies but plenty of internal references. Resolving
@@ -763,7 +782,7 @@ async fn a_recursive_schema_resolves_to_a_recursive_reader() {
         .schema(NODE)
         .build()
         .expect("encoder builds")
-        .encode(node_value(), "nodes", EncodeTarget::Value)
+        .encode_value(node_value(), "nodes", EncodeTarget::Value, ())
         .await
         .expect("encoding succeeds");
 
@@ -772,7 +791,7 @@ async fn a_recursive_schema_resolves_to_a_recursive_reader() {
         .reader_schema(NODE_READER)
         .build()
         .expect("decoder builds")
-        .decode(framed)
+        .decode_value(framed)
         .await
         .expect("a recursive payload resolves to a recursive reader schema");
 
@@ -803,7 +822,12 @@ async fn reader_dependencies_may_be_listed_in_any_order() {
         .build()
         .expect("order must not matter");
 
-    assert_resolved_to_reader(&decoder.decode(framed).await.expect("decoding succeeds"));
+    assert_resolved_to_reader(
+        &decoder
+            .decode_value(framed)
+            .await
+            .expect("decoding succeeds"),
+    );
 }
 
 /// A reader schema whose references were never supplied: the message has to
@@ -878,7 +902,12 @@ async fn a_parsed_reader_schema_carries_its_own_dependencies() {
         .build()
         .expect("parsed schemas need no round-trip through JSON");
 
-    assert_resolved_to_reader(&decoder.decode(framed).await.expect("decoding succeeds"));
+    assert_resolved_to_reader(
+        &decoder
+            .decode_value(framed)
+            .await
+            .expect("decoding succeeds"),
+    );
 }
 
 /// A parsed reader schema with a dangling reference cannot fail at parse time —

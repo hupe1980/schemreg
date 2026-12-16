@@ -11,11 +11,11 @@
 //! ```
 
 use apache_avro::types::Value;
-use bytes::Bytes;
 use schemreg::avro::{AvroSchemaDecoder, AvroSchemaEncoder};
 use schemreg::traits::SchemaRegistryClient;
 use schemreg::types::{Schema, SchemaId, SchemaReference, SchemaType, SchemaVersion};
 use schemreg::{EncodeTarget, Result, SchemaRegError};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -79,6 +79,13 @@ impl SchemaRegistryClient for MockRegistry {
 
 // ── Main ──────────────────────────────────────────────────────────────────
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Order {
+    id: i32,
+    item: String,
+    amount: f64,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let schema_json = r#"{
@@ -93,68 +100,47 @@ async fn main() -> anyhow::Result<()> {
     }"#;
 
     let registry = MockRegistry::default();
-
-    // ── Encoder ───────────────────────────────────────────────────────────
     let encoder = AvroSchemaEncoder::builder()
         .registry(registry.clone())
         .schema(schema_json)
         .build()?;
+    let decoder = AvroSchemaDecoder::new(registry);
 
-    let original = Value::Record(vec![
-        ("id".into(), Value::Int(1001)),
-        ("item".into(), Value::String("Widget".into())),
-        ("amount".into(), Value::Double(19.99)),
-    ]);
-
-    println!("Encoding: {original:?}");
-    let framed: Bytes = encoder
-        .encode(original.clone(), "orders", EncodeTarget::Value)
+    // ── Typed: any T: Serialize in, any T: DeserializeOwned out ───────────
+    let order = Order {
+        id: 1001,
+        item: "Widget".into(),
+        amount: 19.99,
+    };
+    println!("Encoding: {order:?}");
+    // `()`: this record carries no headers; the schema id goes in the prefix.
+    let bytes = encoder
+        .encode(&order, "orders", EncodeTarget::Value, ())
         .await?;
     println!(
         "Framed bytes ({} total): magic={:#04x} schema_id={}",
-        framed.len(),
-        framed[0],
-        u32::from_be_bytes([framed[1], framed[2], framed[3], framed[4]])
+        bytes.len(),
+        bytes[0],
+        u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]])
     );
-
-    // ── Decoder ───────────────────────────────────────────────────────────
-    let decoder = AvroSchemaDecoder::new(registry);
-    let decoded: Value = decoder.decode(framed).await?;
+    let decoded: Order = decoder.decode(bytes).await?;
     println!("Decoded:  {decoded:?}");
+    assert_eq!(order, decoded, "round-trip mismatch");
+    println!("Typed round-trip OK ✓");
 
-    assert_eq!(original, decoded, "round-trip mismatch");
-    println!("\nRound-trip OK ✓");
-
-    // ── Serde convenience ─────────────────────────────────────────────────
-    // The encode_ser/decode_de methods accept any T: Serialize/Deserialize;
-    // they convert via apache_avro's serde bridge rather than using a derive macro.
-    #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-    struct OrderSerde {
-        id: i32,
-        item: String,
-        amount: f64,
-    }
-
-    let registry2 = MockRegistry::default();
-    let encoder2 = AvroSchemaEncoder::builder()
-        .registry(registry2.clone())
-        .schema(schema_json)
-        .build()?;
-
-    let order = OrderSerde {
-        id: 2002,
-        item: "Gadget".into(),
-        amount: 49.95,
-    };
-    let framed2 = encoder2
-        .encode_ser(&order, "orders", EncodeTarget::Value)
+    // ── Generic: apache_avro's Value when no Rust type fits ───────────────
+    let value = Value::Record(vec![
+        ("id".into(), Value::Int(2002)),
+        ("item".into(), Value::String("Gadget".into())),
+        ("amount".into(), Value::Double(49.95)),
+    ]);
+    let bytes = encoder
+        .encode_value(value.clone(), "orders", EncodeTarget::Value, ())
         .await?;
-
-    let decoder2 = AvroSchemaDecoder::new(registry2);
-    let roundtripped: OrderSerde = decoder2.decode_de(framed2).await?;
-    println!("Serde round-trip: {roundtripped:?}");
-    assert_eq!(order, roundtripped);
-    println!("Serde round-trip OK ✓");
+    let decoded = decoder.decode_value(bytes).await?;
+    println!("Value round-trip: {decoded:?}");
+    assert_eq!(value, decoded);
+    println!("Value round-trip OK ✓");
 
     Ok(())
 }

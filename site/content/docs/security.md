@@ -1,5 +1,5 @@
 +++
-title = "Registry authentication and TLS"
+title = "Schema registry authentication and TLS"
 description = "Configure bearer token refresh, private CAs and mutual TLS for Confluent and Apicurio in Rust. Check credential handling and input limits."
 weight = 9
 +++

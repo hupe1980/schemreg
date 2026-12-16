@@ -39,8 +39,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use bytes::Bytes;
     use schemreg::{
         ConfluentSchemaEncoder, EncodeTarget, Framing, Result, Schema, SchemaGuid, SchemaId,
-        SchemaReference, SchemaRegistryClient, SchemaResolution, SchemaType, SchemaVersion,
-        decode_schema_id_header, decode_wire_format,
+        SchemaIdPlacement, SchemaReference, SchemaRegistryClient, SchemaResolution, SchemaType,
+        SchemaVersion, decode_schema_id_header, decode_wire_format,
     };
 
     const SCHEMA: &str =
@@ -138,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Framing::SchemaId,
     )?;
     let framed = enc
-        .encode(body.clone(), "orders", None, EncodeTarget::Value)
+        .encode(body.clone(), "orders", EncodeTarget::Value, ())
         .await?;
     let (key, _) = decode_wire_format(&framed)?;
     println!("  prefix:        {}", hex(&framed[..5]));
@@ -157,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Framing::SchemaId,
     )?;
     for _ in 0..3 {
-        enc.encode(body.clone(), "orders", None, EncodeTarget::Value)
+        enc.encode(body.clone(), "orders", EncodeTarget::Value, ())
             .await?;
     }
     println!(
@@ -176,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Framing::SchemaId,
     )?;
     match enc
-        .encode(body.clone(), "orders", None, EncodeTarget::Value)
+        .encode(body.clone(), "orders", EncodeTarget::Value, ())
         .await
     {
         Ok(_) => println!("  unexpectedly succeeded"),
@@ -199,7 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Framing::SchemaId,
     )?;
     let framed = enc
-        .encode(body.clone(), "orders", None, EncodeTarget::Value)
+        .encode(body.clone(), "orders", EncodeTarget::Value, ())
         .await?;
     println!(
         "  identifier:  {}  ← the subject head, not this encoder's own schema",
@@ -220,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Framing::SchemaGuid,
     )?;
     let framed = enc
-        .encode(body.clone(), "orders", None, EncodeTarget::Value)
+        .encode(body.clone(), "orders", EncodeTarget::Value, ())
         .await?;
     let (key, payload) = decode_wire_format(&framed)?;
     println!("  prefix:      {}", hex(&framed[..17]));
@@ -231,24 +231,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // ── 5. Header placement — the payload carries no prefix ───────────────
-    println!("\n=== encode_with_header — identifier in a Kafka record header ===");
-    let enc = encoder(
-        Stub::new(true),
-        SchemaResolution::LookupOnly,
-        Framing::SchemaGuid,
-    )?;
-    let record = enc
-        .encode_with_header(body.clone(), "orders", None, EncodeTarget::Value)
+    println!("\n=== SchemaIdPlacement::Header — identifier in a Kafka record header ===");
+    let enc = ConfluentSchemaEncoder::builder()
+        .registry(Stub::new(true))
+        .schema(SCHEMA, SchemaType::Avro)
+        .resolution(SchemaResolution::LookupOnly)
+        .framing(Framing::SchemaGuid)
+        .placement(SchemaIdPlacement::Header)
+        .build()?;
+    // The record's own header list; the encoder writes the identifier into it.
+    let mut headers: Vec<(String, Bytes)> = vec![("trace-id".into(), Bytes::from_static(b"abc"))];
+    let payload = enc
+        .encode(body.clone(), "orders", EncodeTarget::Value, &mut headers)
         .await?;
-    println!("  header name:  {}", record.header_name);
-    println!("  header value: {}", hex(&record.header_value));
+    let (name, value) = &headers[1];
+    println!("  header name:  {name}");
+    println!("  header value: {}", hex(value));
     println!(
         "  payload:      {} bytes, unframed — write both, or the schema is lost",
-        record.payload.len()
+        payload.len()
     );
-    let (key, indexes) = decode_schema_id_header(&record.header_value)?;
+    let (key, indexes) = decode_schema_id_header(value)?;
     println!("  decoded:      {key}, message-index {indexes:?}");
-    assert_eq!(&record.payload[..], &body[..]);
+    assert_eq!(payload, body);
 
     println!(
         "\nPick LookupOnly wherever schemas are owned by CI, and SchemaGuid \

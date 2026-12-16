@@ -365,10 +365,14 @@ mod try_decode {
                 r#"{"type":"record","name":"R","fields":[{"name":"s","type":"string"},
                    {"name":"a","type":{"type":"array","items":"long"}}]}"#,
             )),
-            json: JsonSchemaDecoder::with_validation(one(
-                SchemaType::Json,
-                r#"{"type":"object","properties":{"s":{"type":"string"}}}"#,
-            )),
+            json: JsonSchemaDecoder::builder()
+                .registry(one(
+                    SchemaType::Json,
+                    r#"{"type":"object","properties":{"s":{"type":"string"}}}"#,
+                ))
+                .validate(true)
+                .build()
+                .unwrap(),
             protobuf: ProtobufSchemaDecoder::new(one(SchemaType::Protobuf, "")),
         };
         tokio::runtime::Builder::new_current_thread()
@@ -382,8 +386,8 @@ mod try_decode {
     });
 
     fn decode_all(record: WireRecord) {
-        let _ = WARM.avro.try_decode(record.clone());
-        let _ = WARM.json.try_decode(record.clone());
+        let _ = WARM.avro.try_decode_value(record.clone());
+        let _ = WARM.json.try_decode::<serde_json::Value>(record.clone());
         let _ = WARM.protobuf.decode::<Timestamp>(record);
     }
 

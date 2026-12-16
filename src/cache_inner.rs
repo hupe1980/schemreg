@@ -50,7 +50,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::oneshot;
-use tracing::debug;
+use tracing::{Instrument, debug, field};
+
+use crate::stats::{CacheStats, Counters};
 
 use crate::error::{Result, SchemaRegError};
 
@@ -99,6 +101,9 @@ pub(crate) struct InMemoryCache<K, V> {
     in_flight: Mutex<HashMap<K, InFlight<V>>>,
     /// Builds the error handed to waiters when a leader is cancelled.
     make_cancelled_error: fn(&K) -> SchemaRegError,
+    /// Names the cache in `schemreg.cache.fill` spans.
+    name: &'static str,
+    counters: Counters,
 }
 
 impl<K, V> InMemoryCache<K, V>
@@ -121,7 +126,21 @@ where
             invalidation_generation: AtomicU64::new(0),
             in_flight: Mutex::new(HashMap::new()),
             make_cancelled_error,
+            name: "cache",
+            counters: Counters::default(),
         }
+    }
+
+    /// Name the cache in `schemreg.cache.fill` spans.
+    pub(crate) fn named(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// A snapshot of the counters plus the current size and bound.
+    pub(crate) fn stats(&self) -> CacheStats {
+        self.counters
+            .snapshot(self.len(), self.max_entries.unwrap_or(usize::MAX))
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -151,6 +170,26 @@ where
         allow(dead_code)
     )]
     pub(crate) fn get(&self, key: &K) -> Option<Arc<V>> {
+        let found = self.peek(key);
+        match found {
+            Some(_) => self.counters.hit(),
+            None => self.counters.sync_miss(),
+        }
+        found
+    }
+
+    /// [`get`](Self::get) without counting: for inspection accessors that
+    /// must not skew the hit rate.
+    #[cfg_attr(
+        not(any(
+            feature = "confluent",
+            feature = "avro",
+            feature = "json",
+            feature = "protobuf"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn peek(&self, key: &K) -> Option<Arc<V>> {
         self.store.read().entries.get(key).map(Arc::clone)
     }
 
@@ -171,6 +210,7 @@ where
             let mut store = self.store.write();
             if store.entries.remove(key).is_some() {
                 store.order.retain(|cached| cached != key);
+                self.counters.invalidated(1);
             }
         }
 
@@ -204,6 +244,7 @@ where
             for key in &doomed {
                 entries.remove(key);
             }
+            self.counters.invalidated(doomed.len());
             order.retain(|k| entries.contains_key(k));
             doomed
         };
@@ -229,6 +270,7 @@ where
         let cancelled: Vec<(K, InFlight<V>)> = self.in_flight.lock().drain().collect();
         {
             let mut store = self.store.write();
+            self.counters.invalidated(store.entries.len());
             store.entries.clear();
             store.order.clear();
         }
@@ -265,7 +307,7 @@ where
             );
             return;
         }
-        insert_locked(&mut store, self.max_entries, key, value);
+        insert_locked(&mut store, self.max_entries, &self.counters, key, value);
     }
 
     // ── Coalescing fetch ──────────────────────────────────────────────────
@@ -298,6 +340,7 @@ where
     {
         // Fast path: a read lock and a refcount bump.
         if let Some(v) = self.store.read().entries.get(&key).filter(|v| fresh(v)) {
+            self.counters.hit();
             return Ok(Arc::clone(v));
         }
 
@@ -318,6 +361,7 @@ where
             // and this lock.
             let previous = self.store.read().entries.get(&key).cloned();
             if let Some(v) = previous.as_ref().filter(|v| fresh(v)) {
+                self.counters.hit();
                 return Ok(Arc::clone(v));
             }
 
@@ -344,6 +388,7 @@ where
         let (leader_token, previous) = match role {
             // The leader, or a cancellation, wakes us.
             Role::Waiter(rx) => {
+                self.counters.coalesced();
                 return rx.await.map_err(|_| (self.make_cancelled_error)(&key))?;
             }
             Role::Leader(token, previous) => (token, previous),
@@ -358,7 +403,17 @@ where
             completed: false,
         };
 
-        let result = fetch(previous.clone()).await;
+        self.counters.miss();
+        let span = tracing::debug_span!(
+            "schemreg.cache.fill",
+            schemreg.cache = self.name,
+            schemreg.outcome = field::Empty,
+        );
+        let result = fetch(previous.clone()).instrument(span.clone()).await;
+        span.record("schemreg.outcome", crate::stats::outcome(&result));
+        if result.is_err() {
+            self.counters.fill_error();
+        }
 
         // Claim the in-flight slot. Failing to claim it means `invalidate` or
         // `clear` removed it while the fetch was running: the result is still
@@ -387,7 +442,13 @@ where
                 outcome = Ok(Arc::clone(current));
             } else if let Ok(value) = &outcome {
                 debug!(?key, "cache miss — fetched from backend");
-                insert_locked(&mut store, self.max_entries, key.clone(), Arc::clone(value));
+                insert_locked(
+                    &mut store,
+                    self.max_entries,
+                    &self.counters,
+                    key.clone(),
+                    Arc::clone(value),
+                );
             } else if store.entries.remove(&key).is_some() {
                 store.order.retain(|cached| cached != &key);
             }
@@ -414,8 +475,13 @@ where
 }
 
 /// Insert into a locked store, evicting the oldest entry when at capacity.
-fn insert_locked<K, V>(store: &mut Store<K, V>, max_entries: Option<usize>, key: K, value: Arc<V>)
-where
+fn insert_locked<K, V>(
+    store: &mut Store<K, V>,
+    max_entries: Option<usize>,
+    counters: &Counters,
+    key: K,
+    value: Arc<V>,
+) where
     K: Hash + Eq + Clone,
 {
     if store.entries.insert(key.clone(), value).is_some() {
@@ -433,6 +499,7 @@ where
         match store.order.pop_front() {
             Some(evicted) => {
                 store.entries.remove(&evicted);
+                counters.evicted();
             }
             None => break,
         }
@@ -460,6 +527,7 @@ where
         if self.completed {
             return;
         }
+        self.cache.counters.fill_error();
         if let Some(waiters) = self.cache.take_in_flight(&self.key, self.token) {
             self.cache.notify_cancelled(&self.key, waiters);
         }

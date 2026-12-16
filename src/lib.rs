@@ -21,12 +21,14 @@
 //! | Wire format | [`encode_wire_format`], [`decode_wire_format`], [`encode_protobuf_wire_format`], [`decode_protobuf_message_indexes`], [`encode_schema_id_header`], [`decode_schema_id_header`], [`encode_glue_wire_format`], [`decode_glue_wire_format`], [`detect_wire_format`] |
 //! | Schema identity | [`SchemaId`], [`SchemaGuid`], [`SchemaKey`] |
 //! | Registry clients | [`ConfluentSchemaRegistry`], [`ApicurioSchemaRegistry`], [`AwsGlueSchemaRegistry`] |
-//! | Abstraction | [`SchemaRegistryClient`], [`DynSchemaRegistryClient`], [`GlueSchemaRegistryClient`], [`PayloadEncoder`], [`PayloadDecoder`] |
+//! | Abstraction | [`SchemaRegistryClient`], [`DynSchemaRegistryClient`], [`GlueSchemaRegistryClient`] |
 //! | Caching | [`CachedSchemaRegistry`], [`CachedGlueSchemaRegistry`], [`AnySchemaCache`] |
-//! | Codecs | [`AvroSchemaEncoder`], [`AvroSchemaDecoder`], [`JsonSchemaEncoder`], [`JsonSchemaDecoder`], [`ProtobufSchemaEncoder`], [`ProtobufSchemaDecoder`] |
-//! | Producer policy | [`SchemaResolution`] — register, look up, or follow the subject head; [`Framing`] — v0 or v1 |
-//! | Decoder input | [`WireRecord`] — record bytes plus the schema-id header, read header-first |
-//! | Framing-only decode | [`WireFormatDecoder`], [`HeaderFramed`] |
+//! | Codecs | [`ConfluentSchemaEncoder`] (bytes you serialized), [`AvroSchemaEncoder`], [`AvroSchemaDecoder`], [`JsonSchemaEncoder`], [`JsonSchemaDecoder`], [`ProtobufSchemaEncoder`], [`ProtobufSchemaDecoder`] |
+//! | Producer policy | [`SchemaResolution`] — register, look up, follow the subject head, or select it by metadata; [`Framing`] — v0 or v1 |
+//! | Record headers | [`RecordHeaders`] — what every encoder writes the schema-id header into, and [`WireRecord`] reads it from, header-first |
+//! | Framing-only decode | [`WireFormatDecoder`] |
+//! | Data contracts | [`RulePolicy`] — refuse (default) or ignore schemas whose rules would apply; [`ContractMetadata`], [`RuleSet`] |
+//! | Observability | [`CacheStats`] from every cache's `stats()`; `tracing` spans on cache fills and registry requests |
 //! | Resilience | [`RetryPolicy`] — retry budget, jittered back-off, `Retry-After` (with `confluent` or `apicurio`) |
 //!
 //! # Cargo features
@@ -43,6 +45,7 @@
 //! | `avro` | Avro serialise/deserialise via `apache-avro`, with schema-reference resolution |
 //! | `json` | JSON Schema validate/serialise via `jsonschema` |
 //! | `protobuf` | Protobuf serialise/deserialise via `prost`, with the message-index path derived from the descriptor |
+//! | `testing` | [`testing::InMemoryRegistry`] — a Confluent-semantics registry for your tests, with read-only mode, call counters and failure rehearsal |
 //!
 //! # Quick start
 //!
@@ -64,10 +67,11 @@
 //! [`SchemaRegistryClient::get_schema_by_key`] and the right lookup happens
 //! either way.
 //!
-//! # Producer policy
+//! # One shape for every codec
 //!
-//! Every encoder in the crate takes two settings that decide what happens
-//! before a byte is written, and both default to the least surprising answer:
+//! Every encoder is built once and then called with the value, the topic, the
+//! side, and the record's headers; every decoder takes the record and returns
+//! the type you name:
 //!
 //! ```rust,ignore
 //! let encoder = AvroSchemaEncoder::builder()
@@ -75,15 +79,31 @@
 //!     .schema(ORDER_SCHEMA)
 //!     .resolution(SchemaResolution::LookupOnly)   // never writes to the registry
 //!     .framing(Framing::SchemaGuid)               // wire format v1
+//!     .placement(SchemaIdPlacement::Header)       // identifier in a Kafka header
 //!     .build()?;
+//!
+//! let mut headers = Vec::<(String, Bytes)>::new();
+//! let payload = encoder.encode(&order, "orders", EncodeTarget::Value, &mut headers).await?;
+//!
+//! let record = WireRecord::from_headers(EncodeTarget::Value, payload, &headers);
+//! let order: Order = decoder.decode(record).await?;
 //! ```
 //!
-//! [`SchemaResolution`] answers *which identifier does this subject resolve
-//! to*: [`AutoRegister`](SchemaResolution::AutoRegister) (the default, and the
-//! one that writes), [`LookupOnly`](SchemaResolution::LookupOnly), or
-//! [`UseLatestVersion`](SchemaResolution::UseLatestVersion). [`Framing`] answers
-//! *which wire-format version carries it*. Placement — prefix or Kafka header —
-//! is a per-call choice between `encode` and `encode_with_header`.
+//! Three settings decide what happens before a byte is written, and each
+//! defaults to the least surprising answer. [`SchemaResolution`] answers
+//! *which identifier does this subject resolve to*:
+//! [`AutoRegister`](SchemaResolution::AutoRegister) (the default, and the one
+//! that writes), [`LookupOnly`](SchemaResolution::LookupOnly),
+//! [`UseLatestVersion`](SchemaResolution::UseLatestVersion), or
+//! [`UseLatestWithMetadata`](SchemaResolution::UseLatestWithMetadata). [`Framing`] answers
+//! *which wire-format version carries it*, and [`SchemaIdPlacement`] *where*:
+//! a payload prefix (the default) or a Kafka header.
+//!
+//! The encoder owns the schema-id header of its side: with header placement it
+//! replaces it, with prefix placement it removes it. A pipeline that forwards
+//! an inbound record's headers can therefore never ship a stale
+//! `__value_schema_id` that would make a header-first consumer decode the new
+//! bytes under the old schema. Pass `()` for a record without headers.
 //!
 //! # Guarantees and non-guarantees
 //!
@@ -165,6 +185,7 @@ struct ReadmeDoctests;
 
 pub mod cache;
 pub(crate) mod cache_inner;
+pub mod contract;
 pub mod decoder;
 pub mod error;
 pub mod glue;
@@ -186,7 +207,10 @@ pub mod retry;
 pub mod tls {
     pub use reqwest::{Certificate, Identity};
 }
+pub mod stats;
 pub mod subject;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod traits;
 pub mod types;
 pub mod wire;
@@ -220,15 +244,16 @@ pub mod apicurio;
 // `X`. Module paths remain available for callers who prefer them.
 
 pub use cache::{
-    CachedSchemaRegistry, DEFAULT_MAX_CACHE_ENTRIES, WARM_CACHE_CONCURRENCY, WarmCacheError,
+    CachedSchemaRegistry, DEFAULT_CACHE_CAPACITY, WARM_CACHE_CONCURRENCY, WarmCacheError,
 };
+pub use contract::{ContractMetadata, Direction, Rule, RuleKind, RuleMode, RulePolicy, RuleSet};
 pub use decoder::{DecodedMessage, SchemaFormat, SchemaMetadata, WireFormatDecoder};
 pub use error::{CacheMiss, Result, SchemaRegError, TokenError};
 pub use glue::{
-    CachedGlueSchemaRegistry, DEFAULT_MAX_GLUE_CACHE_ENTRIES, DynGlueSchemaRegistryClient,
-    GlueCompression, GlueDataFormat, GlueSchema, GlueSchemaRegistryClient, GlueSchemaVersionId,
-    WarmGlueCacheError, decode_glue_wire_format, decode_glue_wire_format_borrowed,
-    decode_glue_wire_format_bytes, encode_glue_wire_format,
+    CachedGlueSchemaRegistry, DynGlueSchemaRegistryClient, GlueCompression, GlueDataFormat,
+    GlueSchema, GlueSchemaRegistryClient, GlueSchemaVersionId, WarmGlueCacheError,
+    decode_glue_wire_format, decode_glue_wire_format_borrowed, decode_glue_wire_format_bytes,
+    encode_glue_wire_format,
 };
 #[cfg(any(
     feature = "confluent",
@@ -236,20 +261,19 @@ pub use glue::{
     feature = "json",
     feature = "protobuf"
 ))]
-pub use resolver::{DEFAULT_MAX_SUBJECT_CACHE_ENTRIES, Framing, SchemaResolution};
+pub use resolver::{Framing, SchemaResolution};
 #[cfg(any(feature = "confluent", feature = "apicurio"))]
 pub use retry::{DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES, RetryPolicy};
+pub use stats::CacheStats;
 pub use subject::{CustomSubjectFn, SubjectNameStrategy};
-pub use traits::{
-    AnySchemaCache, DynSchemaRegistryClient, PayloadDecoder, PayloadEncoder, SchemaRegistryClient,
-};
+pub use traits::{AnySchemaCache, DynSchemaRegistryClient, SchemaRegistryClient};
 pub use types::{
     ArtifactId, CompatibilityLevel, EncodeTarget, Schema, SchemaGuid, SchemaId, SchemaKey,
     SchemaReference, SchemaType, SchemaVersion,
 };
 pub use wire::{
-    DetectedWireFormat, HeaderFramed, KEY_SCHEMA_ID_HEADER, MAGIC_BYTE_V0, MAGIC_BYTE_V1,
-    PREFIX_LEN_V0, PREFIX_LEN_V1, SchemaIdPlacement, VALUE_SCHEMA_ID_HEADER, WireRecord,
+    DetectedWireFormat, KEY_SCHEMA_ID_HEADER, MAGIC_BYTE_V0, MAGIC_BYTE_V1, PREFIX_LEN_V0,
+    PREFIX_LEN_V1, RecordHeaders, SchemaIdPlacement, VALUE_SCHEMA_ID_HEADER, WireRecord,
     decode_protobuf_message_indexes, decode_schema_id_header, decode_wire_format,
     decode_wire_format_bytes, decode_wire_prefix, detect_wire_format, encode_protobuf_wire_format,
     encode_schema_id_header, encode_wire_format, schema_id_header_name,
@@ -270,17 +294,13 @@ pub use apicurio::{ApicurioIdKind, ApicurioSchemaRegistry, ApicurioSchemaRegistr
 #[cfg(feature = "avro")]
 pub use avro::{
     AvroSchemaDecoder, AvroSchemaDecoderBuilder, AvroSchemaEncoder, AvroSchemaEncoderBuilder,
-    DEFAULT_MAX_AVRO_SCHEMA_CACHE_ENTRIES,
 };
 
 #[cfg(feature = "protobuf")]
 pub use protobuf::{
-    ProtobufSchemaDecoder, ProtobufSchemaEncoder, ProtobufSchemaEncoderBuilder, UnframedProtobuf,
-    message_index_path,
+    ProtobufSchemaDecoder, ProtobufSchemaDecoderBuilder, ProtobufSchemaEncoder,
+    ProtobufSchemaEncoderBuilder, UnframedProtobuf, message_index_path,
 };
 
 #[cfg(feature = "json")]
-pub use json::{
-    DEFAULT_MAX_JSON_VALIDATOR_CACHE_ENTRIES, JsonSchemaDecoder, JsonSchemaEncoder,
-    JsonSchemaEncoderBuilder,
-};
+pub use json::{JsonSchemaDecoder, JsonSchemaEncoder, JsonSchemaEncoderBuilder};

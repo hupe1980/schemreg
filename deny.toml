@@ -67,10 +67,9 @@ skip = [
     { name = "block-buffer", reason = "follows digest 0.10 vs 0.11" },
     { name = "crypto-common", reason = "follows digest 0.10 vs 0.11" },
     { name = "cpufeatures", reason = "follows sha1 0.10 vs sha2 0.11" },
-    # getrandom 0.2 / 0.3 / 0.4 all appear, and r-efi is its UEFI backend —
-    # a target this crate is never built for.
-    { name = "getrandom", reason = "platform deps on 0.2, ahash on 0.3, rand on 0.4" },
-    { name = "r-efi", reason = "UEFI backend of getrandom; its lines pull different majors" },
+    # jni (Android branch of rustls-platform-verifier) is on windows-link 0.100;
+    # parking_lot_core is still on 0.2.
+    { name = "windows-link", reason = "jni 0.22 (rustls-platform-verifier, Android) on 0.100; parking_lot_core on 0.2" },
     # Proc-macro build graph only — neither version reaches the binary.
     { name = "heck", reason = "ouroboros_macro (via apache-avro) on 0.4; strum_macros on 0.5" },
     { name = "syn", reason = "bon-macros (via apache-avro) is on syn 3; prost-derive and strum_macros are still on syn 2" },

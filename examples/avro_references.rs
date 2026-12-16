@@ -21,11 +21,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use apache_avro::types::Value;
 use schemreg::avro::{AvroSchemaDecoder, AvroSchemaEncoder};
 use schemreg::traits::SchemaRegistryClient;
 use schemreg::types::{Schema, SchemaId, SchemaReference, SchemaType, SchemaVersion};
 use schemreg::{EncodeTarget, Result, SchemaRegError};
+use serde::{Deserialize, Serialize};
 
 // ── The schemas ───────────────────────────────────────────────────────────
 
@@ -63,6 +63,35 @@ const ORDER_READER: &str = r#"{
         {"name": "note", "type": "string", "default": "none"}
     ]
 }"#;
+
+// ── The Rust types ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Address {
+    city: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Customer {
+    name: String,
+    home: Address,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Order {
+    id: i32,
+    buyer: Customer,
+    ship_to: Address,
+}
+
+/// The shape `ORDER_READER` resolves to.
+#[derive(Debug, PartialEq, Deserialize)]
+struct OrderView {
+    id: i32,
+    buyer: Customer,
+    note: String,
+}
 
 // ── In-memory mock registry ───────────────────────────────────────────────
 
@@ -197,26 +226,23 @@ async fn main() -> anyhow::Result<()> {
         ])
         .build()?;
 
-    let order = Value::Record(vec![
-        ("id".into(), Value::Int(7)),
-        (
-            "buyer".into(),
-            Value::Record(vec![
-                ("name".into(), Value::String("Ada".into())),
-                (
-                    "home".into(),
-                    Value::Record(vec![("city".into(), Value::String("London".into()))]),
-                ),
-            ]),
-        ),
-        (
-            "shipTo".into(),
-            Value::Record(vec![("city".into(), Value::String("Cambridge".into()))]),
-        ),
-    ]);
+    let order = Order {
+        id: 7,
+        buyer: Customer {
+            name: "Ada".into(),
+            home: Address {
+                city: "London".into(),
+            },
+        },
+        ship_to: Address {
+            city: "Cambridge".into(),
+        },
+    };
 
-    let framed = encoder.encode(order, "orders", EncodeTarget::Value).await?;
-    println!("Encoded {} bytes with a referencing schema ✓", framed.len());
+    let bytes = encoder
+        .encode(&order, "orders", EncodeTarget::Value, ())
+        .await?;
+    println!("Encoded {} bytes with a referencing schema ✓", bytes.len());
 
     // ── Consumer A: the writer schema ─────────────────────────────────────
     //
@@ -224,10 +250,9 @@ async fn main() -> anyhow::Result<()> {
     // reports its `references`, and the decoder walks the closure —
     // Order → Customer → Address, each subject fetched once.
     let plain = AvroSchemaDecoder::new(registry.clone());
-    println!(
-        "Writer-schema decode: {:?}",
-        plain.decode(framed.clone()).await?
-    );
+    let decoded: Order = plain.decode(bytes.clone()).await?;
+    println!("Writer-schema decode: {decoded:?}");
+    assert_eq!(decoded, order);
 
     // ── Consumer B: a reader schema, which also has references ────────────
     //
@@ -240,14 +265,16 @@ async fn main() -> anyhow::Result<()> {
         .reader_dependencies([CUSTOMER, ADDRESS])
         .build()?;
 
-    let decoded = resolving.decode(framed).await?;
+    let decoded: OrderView = resolving.decode(bytes).await?;
     println!("Reader-schema decode: {decoded:?}");
-
-    let Value::Record(fields) = &decoded else {
-        anyhow::bail!("expected a record")
-    };
-    let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["id", "buyer", "note"]);
+    assert_eq!(
+        decoded,
+        OrderView {
+            id: 7,
+            buyer: order.buyer,
+            note: "none".into(),
+        }
+    );
     println!("  `shipTo` dropped, `note` defaulted, `buyer` still resolved ✓");
 
     // ── What a mistake looks like ─────────────────────────────────────────

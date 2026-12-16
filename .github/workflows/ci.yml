@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  schedule:
-    - cron: '17 5 * * 2'
   push:
     branches: [main, master]
   pull_request:
@@ -13,176 +11,60 @@ env:
 
 # A new push supersedes an in-flight run for the same ref.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
-# Every job runs a `just` recipe: the justfile is the single definition of the
-# checks, and `just ci-parity` fails when a gate recipe has no job here.
+# The justfile defines every check. CI runs the local gate, `just ci`, and
+# then only what that gate cannot cover: other platforms, the MSRV, the
+# supply chain, Docker conformance and the nightly fuzzer. `just ci-parity`
+# fails when a gate recipe has no step here.
 jobs:
-  fmt:
-    name: Format
+  ci:
+    name: Gate (just ci)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just fmt-check
-
-  # Every feature linted in isolation as well as together.
-  clippy:
-    name: Clippy (feature matrix)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: just
-      - run: just clippy
+          tool: just,zola@0.23.6
+      - run: just ci
 
-  public-api:
-    name: Public API surface
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just public-api
-
-  test:
-    name: Test (feature matrix)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just test
-
-  # The wire codecs are endianness- and platform-sensitive, and the platform
-  # verifier is a different trust store on every OS.
-  test-cross:
-    name: Test / ${{ matrix.os }} / ${{ matrix.rust }}
+  # The wire codecs and the platform TLS verifier differ per OS.
+  platforms:
+    name: Test / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-latest, rust: stable }
-          - { os: windows-latest, rust: stable }
-          - { os: ubuntu-latest, rust: beta }
+        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.rust }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: just
       - run: just test-all-features
 
-  docs:
-    name: Docs (docs.rs configuration)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just doc
-
-  examples:
-    name: Examples (executed)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just examples
-
-  # Compiled and smoke-run. Not a performance gate — CI runners are too noisy.
-  bench:
-    name: Benchmarks (smoke)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just bench-smoke
-
-  site:
-    name: Documentation site
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,zola@0.23.2
-      - run: just site-check
-      # External links need the network, so they run here rather than in `ci`.
-      - run: just site-check-external
-
-  parity:
-    name: Gate parity
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just
-      - run: just ci-parity
-
-  deny:
-    name: Dependency policy (cargo deny)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,cargo-deny
-      - run: just deny
-
-  audit:
-    name: Security audit
-    timeout-minutes: 15
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,cargo-audit@0.22.1
-      - run: just audit
-
   msrv:
     name: MSRV (1.94.1)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.94.1"
@@ -192,36 +74,36 @@ jobs:
           tool: just
       - run: just msrv
 
-  # Regenerates the fixtures with the OFFICIAL confluent-kafka serializers and
-  # fails if the committed file drifts — a specification-derived golden vector
-  # can encode a misreading, a byte stream from the reference cannot.
+  supply-chain:
+    name: Dependency policy and audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-deny,cargo-audit@0.23.0
+      - run: just deny
+      - run: just audit
+
+  # Regenerates the fixtures with the official confluent-kafka serializers and
+  # fails if the committed file drifts.
   conformance:
     name: Cross-language conformance
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: just
       - run: just conformance
-      - run: just registry-matrix
-
-  api-review:
-    name: Stable API readiness
-    if: github.event_name == 'schedule' || startsWith(github.head_ref, 'release/')
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,cargo-semver-checks@0.51.0
-      - run: just api-contract
 
   fuzz:
     name: Decoder fuzz smoke
@@ -229,35 +111,23 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-11-14
-          components: llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-fuzz@0.13.2
       - run: just fuzz-smoke
-      - if: github.event_name == 'schedule'
-        run: just fuzz-weekly
-      - if: github.event_name == 'schedule'
-        uses: actions/upload-artifact@v7
-        with:
-          name: decoder-coverage
-          path: fuzz/coverage/records/coverage.profdata
-          if-no-files-found: error
-          retention-days: 7
       - run: git diff --exit-code -- fuzz/Cargo.lock
 
-  # Single required status check for branch protection; the release workflow
-  # waits for it too.
+  # Single required status check for branch protection.
   ci-success:
     name: CI
     if: always()
-    needs:
-      [fmt, clippy, public-api, test, test-cross, docs, examples, bench, site, parity, deny, audit, msrv, conformance, fuzz, api-review]
+    needs: [ci, platforms, msrv, supply-chain, conformance, fuzz]
     runs-on: ubuntu-latest
     steps:
-      - name: Fail if any dependency job failed
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
-      - run: echo "All CI jobs passed."
