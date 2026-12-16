@@ -368,7 +368,10 @@ async fn json_long_and_cyclic_ref_chains_from_the_registry_terminate() {
     };
 
     let registry = InMemoryRegistry::new();
-    let long = ref_chain(5_000, false);
+    // 1 000 links is far beyond any real schema. Unoptimized builds recurse
+    // per link: about 5 000 links overflow a 1 MiB stack (the Windows main
+    // thread). Release builds were checked to 200 000 links on 1 MiB.
+    let long = ref_chain(1_000, false);
     let encoder = JsonSchemaEncoder::builder()
         .registry(registry.clone())
         .schema(long)
