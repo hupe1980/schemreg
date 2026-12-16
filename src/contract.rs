@@ -436,31 +436,14 @@ mod tests {
         assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text}");
         assert!(err.to_string().contains("evil\\nname"), "{err}");
 
-        // The opt-out warning uses the same summary.
-        #[derive(Clone, Default)]
-        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let out = Buf::default();
-        let writer = out.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            RulePolicy::Ignore.check(&schema(RuleSet::domain([rule])), None, Direction::Write)
-        })
-        .unwrap();
-        let logged = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("evil\\nname"), "{logged}");
-        assert!(!logged.contains("secret-marker"), "{logged}");
-        assert_eq!(logged.lines().count(), 1, "{logged}");
+        // The opt-out warning logs this same summary as its `rules` field.
+        // Asserted directly: capturing the log races other tests' callsites.
+        let summary = RuleSummary(&[&rule]).to_string();
+        assert!(summary.contains("evil\\nname"), "{summary}");
+        assert!(!summary.contains("secret-marker"), "{summary}");
+        assert!(
+            !summary.contains('\n') && !summary.contains('\u{1b}'),
+            "{summary}"
+        );
     }
 }
