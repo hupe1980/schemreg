@@ -76,6 +76,7 @@
   "description": {{ config.description | json_encode | safe }},
   "codeRepository": "{{ config.extra.repo }}",
   "programmingLanguage": "Rust",
+  "sameAs": ["{{ config.extra.crates_io }}", "{{ config.extra.docs_rs }}"],
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
   "version": "{{ config.extra.crate_version }}",
   "runtimePlatform": "Rust",

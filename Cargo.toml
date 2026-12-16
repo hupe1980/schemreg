@@ -1,10 +1,10 @@
 [package]
 name        = "schemreg"
-version     = "0.10.0"
+version     = "0.11.0"
 edition     = "2024"
 rust-version = "1.94.1"
 authors     = ["hupe1980"]
-description = "Async Rust schema registry client for Kafka with Avro, JSON Schema and Protobuf codecs for Confluent and Apicurio, plus AWS Glue framing"
+description = "Async Rust schema registry client for Kafka. Avro, JSON Schema and Protobuf codecs for Confluent and Apicurio, plus AWS Glue lookup and framing."
 license     = "MIT OR Apache-2.0"
 repository  = "https://github.com/hupe1980/schemreg"
 documentation = "https://docs.rs/schemreg"
@@ -93,7 +93,7 @@ prost        = { version = "0.14", optional = true, default-features = false, fe
 prost-reflect = { version = "0.16", optional = true, default-features = false }
 
 [dev-dependencies]
-tokio        = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio        = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow       = "1"
 wiremock = "0.6.5"

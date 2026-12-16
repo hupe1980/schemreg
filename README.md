@@ -8,7 +8,7 @@
 
 **schemreg is an async Rust schema registry client for Kafka.** Encode and
 decode Avro, JSON Schema and Protobuf records with Confluent or Apicurio.
-Use the AWS Glue client for schema versions and Glue framing.
+Look up AWS Glue schema versions and frame Kafka records by UUID.
 
 [Quick start](https://hupe1980.github.io/schemreg/docs/quickstart/) ·
 [API reference](https://docs.rs/schemreg) · [Changelog](CHANGELOG.md)
@@ -22,7 +22,7 @@ Everything is opt-in; the default feature set pulls in no transport stack at all
 | *(none)* | 🔧 Core types, both wire codecs, traits, caching |
 | `confluent` | 🌐 Confluent HTTP client + framing encoder, TLS via rustls on aws-lc-rs |
 | `apicurio` | 🗂️ Native Apicurio Registry v3 client (`/apis/registry/v3/`) |
-| `glue` | ☁️ AWS Glue SDK client, ZLIB compression |
+| `glue` | ☁️ AWS Glue lookup, registration and ZLIB compression |
 | `avro` | 🪶 Avro encode / decode, with transitive schema-reference resolution and reader-schema evolution |
 | `json` | 📋 JSON Schema validate / serialise, with cross-subject `$ref` resolution |
 | `protobuf` | 🧬 Protobuf encode / decode, with descriptor-derived message-index paths |
@@ -43,7 +43,8 @@ from cold encoder and decoder caches without registering a schema. No broker
 or credentials needed.
 
 **Choose permissions first.** The default producer can register schemas.
-Use `SchemaResolution::LookupOnly` when another team owns registration.
+For read-only access, use `SchemaResolution::LookupOnly` with Confluent or
+Apicurio and [`lookup_schema`](#read-only-aws-glue-producers) with AWS Glue.
 Call `prepare` during startup to catch a missing registration before sending.
 
 ## 🚀 Quick start
@@ -150,14 +151,21 @@ Validated JSON must satisfy both contracts. Protobuf requires identical
 source text and no registry references. For independently managed Protobuf
 schemas, prefer exact lookup. Opaque bytes stay the caller's responsibility.
 
-Both REST clients accept a [renewable token provider](https://docs.rs/schemreg/latest/schemreg/struct.TokenProvider.html) via `build_with_token_provider` over HTTPS.
-Concurrent requests share one refresh and cache-only serializers never call it.
-
 Placement is a per-call choice: `encode` puts the prefix in front of the payload,
 `encode_with_header` returns it as a Kafka header value with the payload left
 unframed.
 
 → [Producer configuration](https://hupe1980.github.io/schemreg/docs/producers/)
+
+## Renewable bearer tokens
+
+Use `build_with_token_provider` over HTTPS with Confluent or Apicurio.
+Concurrent calls share one refresh. If renewal fails, the client reuses
+the current token until its original expiry.
+
+Return `TokenError::permanent()` for rejected credentials, `transient()`
+for a temporary outage or `timeout()` for a deadline. Check `is_retryable()`
+before `is_auth_error()`. See the [callback example](https://hupe1980.github.io/schemreg/docs/security/#short-lived-bearer-tokens).
 
 ## 🧭 Registry support
 
@@ -170,13 +178,25 @@ unframed.
 | Apicurio (compat mode) | Confluent framing and REST API | ✅ Via `ConfluentSchemaRegistry` |
 | AWS Glue Schema Registry | `0x03` + compression + 16-byte UUID | ✅ Native SDK client |
 
-¹ The local Docker suite tested Confluent Platform 8.4.0, Karapace 6.2.4,
-Redpanda 26.2.1 and Apicurio 3.3.7 on 2026-12-15. It covers Avro registration,
-exact lookup, ID and version reads, latest and missing subjects. Only Confluent
-returned a GUID in these runs. Run `just registry-matrix` to repeat the checks.
+¹ See [tested registry versions and operations](https://hupe1980.github.io/schemreg/docs/backends/).
 
-Implement `SchemaRegistryClient` for another backend. For dynamic dispatch,
-use `DynSchemaRegistryClient`.
+### Read-only AWS Glue producers
+
+Use `lookup_schema` when another process owns registration. A confirmed
+miss returns `None`. Permission errors and unusable versions return `Err`.
+
+```rust,no_run
+use schemreg::{GlueDataFormat, GlueSchemaRegistryClient, GlueSchemaVersionId};
+
+async fn order_id(registry: &impl GlueSchemaRegistryClient)
+    -> schemreg::Result<Option<GlueSchemaVersionId>>
+{
+    registry.lookup_schema("orders", r#""long""#, GlueDataFormat::Avro).await
+}
+```
+
+Calling `register_schema` can add a version even with `auto_register(false)`.
+That flag controls creation of a missing schema.
 
 → [Choosing a backend](https://hupe1980.github.io/schemreg/docs/backends/)
 
@@ -236,8 +256,8 @@ just contention       # prepared JSON encode latency by worker count
 just site-serve   # the documentation site, at http://127.0.0.1:1111
 ```
 
-`.github/workflows/ci.yml` calls the same recipes. See the [API migration
-review](conformance/downstream/README.md) for the downstream compatibility checks.
+`.github/workflows/ci.yml` calls the same recipes. See the [API contract
+review](https://github.com/hupe1980/schemreg/blob/main/conformance/downstream/README.md) for the downstream compatibility checks.
 
 Issues and pull requests are welcome. The
 [testing strategy](https://hupe1980.github.io/schemreg/docs/testing/) explains

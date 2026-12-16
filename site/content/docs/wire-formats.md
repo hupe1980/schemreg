@@ -1,6 +1,6 @@
 +++
-title = "Wire formats"
-description = "Exactly which bytes go on a Kafka topic: Confluent v0 and v1 prefixes, schema IDs in Kafka headers, the Protobuf message-index array, and the AWS Glue 18-byte header."
+title = "Kafka wire formats and schema IDs"
+description = "Inspect Confluent ID and GUID prefixes, Kafka headers, Protobuf message indexes and the 18-byte AWS Glue header."
 weight = 2
 +++
 

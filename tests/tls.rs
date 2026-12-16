@@ -421,3 +421,52 @@ async fn provider_never_follows_redirects_or_retries_denials() {
         assert_eq!(target.connections.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn retry_budget_covers_transient_exchanges_before_sending() {
+    use schemreg::{AccessToken, TokenError, TokenProvider};
+    use std::time::Duration;
+
+    let pki = pki();
+    let server = serve(&pki, TLS13, false).await;
+    for failure in [
+        TokenError::permanent(),
+        TokenError::transient(),
+        TokenError::timeout(),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let retry = failure.is_retryable();
+        let provider = TokenProvider::new(move || {
+            let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+            let failure = failure.clone();
+            async move {
+                if first {
+                    return Err(failure);
+                }
+                AccessToken::new("fresh", Duration::from_secs(60))
+            }
+        });
+        let client = builder(&server.url)
+            .retry_policy(
+                RetryPolicy::new()
+                    .max_retries(1)
+                    .base_backoff(Duration::from_millis(1)),
+            )
+            .trust_only_root_certificates([ca(&pki)])
+            .build_with_token_provider(provider)
+            .unwrap();
+        let before = server.connections.load(Ordering::SeqCst);
+        let result = client.health_check().await;
+        if retry {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().is_auth_error());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1 + usize::from(retry));
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            before + usize::from(retry)
+        );
+    }
+}

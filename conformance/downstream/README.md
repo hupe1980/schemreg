@@ -1,11 +1,8 @@
 # Public contract review
 
 Install cargo-semver-checks 0.51.0 and run `just api-contract` from a checkout
-with the v0.9.0 commit (fb7ef5fb2d9f80dd4b398942866973b2f82abb7f).
-Allow twenty minutes per cold check. A missing baseline, tool mismatch, failed
-consumer, insufficient version bump or timeout holds the candidate. The command keeps reporting
-independent failures. Use the same compiler for both sides of each comparison.
-The initial review used rustc 1.100.1.
+with the v0.10.0 commit (d7badfd6c3840a59f7a7ca29d7b1f8d5f3ed60a7).
+Use the same compiler for both revisions. Each comparison has a 20-minute timeout. A failed comparison or consumer build blocks release.
 
 | Promise | Evidence |
 |---|---|
@@ -15,7 +12,4 @@ The initial review used rustc 1.100.1.
 | Default registration, lookup-only writes, latest writer identity | tests/schema_resolution.rs, tests/first_record.rs and tests/json_references.rs |
 | Error predicates and retry boundaries | tests/http_behaviour.rs and tests/tls.rs |
 | Frame layout | just conformance, tests/glue_fixtures.rs and tests/conformance_fixtures.rs |
-
-Call `build_with_token_provider` when constructing the client. A provider can
-capture mutable application state. Keeping it out of the builder preserves
-the builder’s panic-safety traits without imposing them on the callback.
+| Token refresh and read-only Glue lookup | src/token.rs, tests/tls.rs and tests/glue_lookup.rs |

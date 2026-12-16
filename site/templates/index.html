@@ -93,8 +93,9 @@
       <div>
         <h2 id="producers-h">How do I prevent schema registration?</h2>
         <p class="section-lede">
-          Use <code>LookupOnly</code> for a read-only producer. Call
-          <code>prepare</code> at startup to detect missing schemas before sending.
+          Use <code>SchemaResolution::LookupOnly</code> with Confluent or Apicurio.
+          For AWS Glue, call <a href="{{ get_url(path='@/docs/backends.md') | safe }}#aws-glue-read-only-lookup"><code>lookup_schema</code></a>
+          to get the version UUID without writing.
         </p>
         <ul class="checklist">
           {% for item in section.extra.producer_points %}
@@ -110,7 +111,7 @@
   <!-- ── Backends ───────────────────────────────────────────────────── -->
   <section class="band alt" aria-labelledby="backends-h">
     <div class="wrap">
-      <h2 id="backends-h">Registry support</h2>
+      <h2 id="backends-h">Which schema registries does schemreg support?</h2>
       <div class="table-scroll">
         <table class="matrix">
           <thead>

@@ -9,7 +9,9 @@
   {% endif %}
 {% endfor %}
 
-{% if prev or next %}
+{% if prev and prev.extra.legacy %}{% set_global prev = false %}{% endif %}
+{% if next and next.extra.legacy %}{% set_global next = false %}{% endif %}
+{% if not page.extra.legacy and (prev or next) %}
 <nav class="page-nav" aria-label="Documentation pages">
   {% if prev %}<a class="page-nav-prev" href="{{ prev.permalink | safe }}"><span>Previous</span><strong>{{ prev.title }}</strong></a>{% else %}<span></span>{% endif %}
   {% if next %}<a class="page-nav-next" href="{{ next.permalink | safe }}"><span>Next</span><strong>{{ next.title }}</strong></a>{% endif %}

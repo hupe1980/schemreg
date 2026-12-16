@@ -129,7 +129,7 @@
 //!
 //! # Error handling
 //!
-//! Every fallible entry point returns [`Result<T>`](Result) with a
+//! Every fallible registry operation returns [`Result<T>`](Result) with a
 //! [`SchemaRegError`]. Classify with the predicates rather than by matching on
 //! variants or message text:
 //!
@@ -140,19 +140,19 @@
 //! match registry.get_schema_by_id(id).await {
 //!     Ok(schema)                       => { let _ = schema; }
 //!     Err(e) if e.is_not_found()       => { /* permanent: no such schema */ }
-//!     Err(e) if e.is_auth_error()      => { /* permanent: rotate credentials */ }
 //!     Err(e) if e.is_retryable()       => { /* transient: back off and retry */ }
+//!     Err(e) if e.is_auth_error()      => { /* permanent: rotate credentials */ }
 //!     Err(e)                           => return Err(e),
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! [`is_retryable`](SchemaRegError::is_retryable) is `true` only for transport
-//! failures (not refused TLS handshakes), HTTP 429, HTTP 5xx, and the registry's own `5xxxx` error codes.
-//! Permanent conditions — not-found, auth, incompatible or invalid schema — are
-//! never marked retryable, on any backend, so an outer retry loop cannot spin
-//! forever.
+//! [`is_retryable`](SchemaRegError::is_retryable) covers transport failures,
+//! HTTP 429 and 5xx, registry `5xxxx` codes, token exchange timeouts and
+//! transient provider errors. Test it before authentication because token
+//! errors satisfy both predicates when transient. TLS refusals, rejected
+//! credentials and invalid or incompatible schemas are permanent.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
@@ -223,7 +223,7 @@ pub use cache::{
     CachedSchemaRegistry, DEFAULT_MAX_CACHE_ENTRIES, WARM_CACHE_CONCURRENCY, WarmCacheError,
 };
 pub use decoder::{DecodedMessage, SchemaFormat, SchemaMetadata, WireFormatDecoder};
-pub use error::{CacheMiss, Result, SchemaRegError};
+pub use error::{CacheMiss, Result, SchemaRegError, TokenError};
 pub use glue::{
     CachedGlueSchemaRegistry, DEFAULT_MAX_GLUE_CACHE_ENTRIES, DynGlueSchemaRegistryClient,
     GlueCompression, GlueDataFormat, GlueSchema, GlueSchemaRegistryClient, GlueSchemaVersionId,

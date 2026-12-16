@@ -14,7 +14,7 @@ use std::sync::Arc;
 const DEFAULT_REGISTRY_NAME: &str = "default-registry";
 
 /// Maximum number of polling attempts when waiting for a schema version
-/// to reach `AVAILABLE` status after registration.
+/// to reach `AVAILABLE` during lookup or registration.
 const DEFAULT_POLL_MAX_ATTEMPTS: u32 = 10;
 
 /// Delay between polling attempts.
@@ -62,9 +62,16 @@ impl AwsGlueSchemaRegistry {
         &self.registry_name
     }
 
-    /// Whether auto-registration is enabled for new schemas.
+    /// Whether registration may create a missing schema.
     pub fn auto_register(&self) -> bool {
         self.auto_register
+    }
+
+    fn schema_id(&self, schema_name: &str) -> aws_sdk_glue::types::SchemaId {
+        aws_sdk_glue::types::SchemaId::builder()
+            .schema_name(schema_name)
+            .registry_name(&self.registry_name)
+            .build()
     }
 
     async fn wait_for_available(
@@ -133,8 +140,9 @@ impl AwsGlueSchemaRegistry {
     }
 
     async fn wait_and_parse_version_id(&self, version_id_str: &str) -> Result<GlueSchemaVersionId> {
+        let id = Self::parse_version_id(version_id_str)?;
         self.wait_for_available(version_id_str).await?;
-        Self::parse_version_id(version_id_str)
+        Ok(id)
     }
 }
 
@@ -200,58 +208,77 @@ impl GlueSchemaRegistryClient for AwsGlueSchemaRegistry {
         Ok(())
     }
 
+    async fn lookup_schema(
+        &self,
+        schema_name: &str,
+        schema: &str,
+        data_format: GlueDataFormat,
+    ) -> Result<Option<GlueSchemaVersionId>> {
+        use aws_sdk_glue::types::SchemaVersionStatus;
+        let response = match self
+            .client
+            .get_schema_by_definition()
+            .schema_id(self.schema_id(schema_name))
+            .schema_definition(schema)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_entity_not_found_exception()) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(map_sdk_error(err)),
+        };
+
+        if response.data_format() != Some(&Self::to_sdk_data_format(data_format)) {
+            return Err(SchemaRegError::invalid_state(
+                "Glue lookup returned a missing or mismatched data format",
+            ));
+        }
+        let id = response.schema_version_id().ok_or_else(|| {
+            SchemaRegError::invalid_state("lookup response missing schema_version_id")
+        })?;
+        match response.status() {
+            Some(SchemaVersionStatus::Available) => Self::parse_version_id(id).map(Some),
+            Some(SchemaVersionStatus::Pending) => {
+                self.wait_and_parse_version_id(id).await.map(Some)
+            }
+            status => Err(SchemaRegError::invalid_state(format!(
+                "unusable Glue schema version status: {status:?}"
+            ))),
+        }
+    }
+
     async fn register_schema(
         &self,
         schema_name: &str,
         schema: &str,
         data_format: GlueDataFormat,
     ) -> Result<GlueSchemaVersionId> {
-        let sdk_format = Self::to_sdk_data_format(data_format);
-        let schema_id = aws_sdk_glue::types::SchemaId::builder()
-            .schema_name(schema_name)
-            .registry_name(&self.registry_name)
-            .build();
-
-        // Check if schema definition already registered.
-        let existing = self
-            .client
-            .get_schema_by_definition()
-            .schema_id(schema_id.clone())
-            .schema_definition(schema)
-            .send()
-            .await;
-
-        if let Ok(response) = existing
-            && let Some(status) = response.status()
-            && *status == aws_sdk_glue::types::SchemaVersionStatus::Available
-            && let Some(version_id_str) = response.schema_version_id()
-        {
-            return Self::parse_version_id(version_id_str);
+        if let Some(id) = self.lookup_schema(schema_name, schema, data_format).await? {
+            return Ok(id);
         }
 
-        // Try registering a new version.
-        let register_result = self
-            .client
-            .register_schema_version()
-            .schema_id(schema_id.clone())
-            .schema_definition(schema)
-            .send()
-            .await;
-
-        match register_result {
-            Ok(response) => {
-                let version_id_str = response.schema_version_id().ok_or_else(|| {
-                    SchemaRegError::invalid_state("register response missing schema_version_id")
-                })?;
-                self.wait_and_parse_version_id(version_id_str).await
-            }
-            Err(register_err) => {
-                if !self.auto_register {
-                    return Err(map_sdk_error(register_err));
-                }
-
-                // Auto-register — create the schema (first version).
-                let create_result = self
+        let register = || {
+            self.client
+                .register_schema_version()
+                .schema_id(self.schema_id(schema_name))
+                .schema_definition(schema)
+                .send()
+        };
+        let response = match register().await {
+            Ok(response) => response,
+            Err(err)
+                if self.auto_register
+                    && err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
+            {
+                match self
                     .client
                     .create_schema()
                     .registry_id(
@@ -260,51 +287,37 @@ impl GlueSchemaRegistryClient for AwsGlueSchemaRegistry {
                             .build(),
                     )
                     .schema_name(schema_name)
-                    .data_format(sdk_format)
+                    .data_format(Self::to_sdk_data_format(data_format))
                     .compatibility(aws_sdk_glue::types::Compatibility::Backward)
                     .schema_definition(schema)
                     .send()
-                    .await;
-
-                match create_result {
-                    Ok(response) => {
-                        let version_id_str = response.schema_version_id().ok_or_else(|| {
+                    .await
+                {
+                    Ok(created) => {
+                        let id = created.schema_version_id().ok_or_else(|| {
                             SchemaRegError::invalid_state(
                                 "create schema response missing schema_version_id",
                             )
                         })?;
-                        self.wait_and_parse_version_id(version_id_str).await
+                        return self.wait_and_parse_version_id(id).await;
                     }
-                    Err(create_err) => {
-                        let fallback = self
-                            .client
-                            .register_schema_version()
-                            .schema_id(schema_id)
-                            .schema_definition(schema)
-                            .send()
-                            .await
-                            .map_err(|e| {
-                                // Preserve the retry semantics of the *final*
-                                // failure; mention the create failure as context.
-                                let classified = map_sdk_error(e);
-                                tracing::warn!(
-                                    create_error = %create_err,
-                                    "auto-register CreateSchema failed; \
-                                     RegisterSchemaVersion retry also failed"
-                                );
-                                classified
-                            })?;
-
-                        let version_id_str = fallback.schema_version_id().ok_or_else(|| {
-                            SchemaRegError::invalid_state(
-                                "register response missing schema_version_id",
-                            )
-                        })?;
-                        self.wait_and_parse_version_id(version_id_str).await
+                    // A concurrent creator won the race. Try the version once more.
+                    Err(err)
+                        if err
+                            .as_service_error()
+                            .is_some_and(|e| e.is_already_exists_exception()) =>
+                    {
+                        register().await.map_err(map_sdk_error)?
                     }
+                    Err(err) => return Err(map_sdk_error(err)),
                 }
             }
-        }
+            Err(err) => return Err(map_sdk_error(err)),
+        };
+        let id = response.schema_version_id().ok_or_else(|| {
+            SchemaRegError::invalid_state("register response missing schema_version_id")
+        })?;
+        self.wait_and_parse_version_id(id).await
     }
 }
 
@@ -324,7 +337,9 @@ impl AwsGlueSchemaRegistryBuilder {
         self
     }
 
-    /// Enable or disable auto-registration of new schemas.
+    /// Allow `register_schema` to create missing schemas (default false).
+    /// It can still add versions to existing schemas when disabled.
+    /// Use [`GlueSchemaRegistryClient::lookup_schema`] for read-only access.
     pub fn auto_register(mut self, enable: bool) -> Self {
         self.auto_register = enable;
         self

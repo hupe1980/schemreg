@@ -1,6 +1,6 @@
 +++
-title = "Security"
-description = "Configure HTTPS, bearer token refresh, private certificate authorities and mutual TLS for Rust schema registry clients. Check request and decoder limits."
+title = "Registry authentication and TLS"
+description = "Configure bearer token refresh, private CAs and mutual TLS for Confluent and Apicurio in Rust. Check credential handling and input limits."
 weight = 9
 +++
 
@@ -27,58 +27,26 @@ non-loopback host, and a warning for `localhost`, `127.0.0.0/8`, and `::1`.
 Private network addresses are not exempt. Renewable providers require
 HTTPS even on loopback.
 
-### What zeroization does not do
-
-`Zeroizing` guarantees the buffer is wiped on drop. It cannot prevent the OS
-paging it out beforehand. Mitigating that needs `mlock`, which is
-platform-specific and requires privileges — out of scope for a client library.
-
----
+`Zeroizing` wipes buffers on drop. It cannot prevent the OS from paging them to disk.
 
 ## Path traversal
 
-The percent-encoder deliberately does **not** encode `.`, because
-`com.example.Order-value` is the most common real subject shape. That means a
-`..` segment would survive encoding, and `DELETE /subjects/..` could be
-collapsed by a proxy into `DELETE /subjects` — mass deletion instead of one
-subject.
-
-Every operation that interpolates a subject into a URL therefore validates it
-first. A subject reaches a URL only after:
-
-- non-empty
-- ≤ 512 bytes
-- no `.` or `..` segment under either `/` or `\`
-- no `.` or `..` segment in its **percent-decoded** form
-
-That last check is defence in depth. This crate encodes `..%2fadmin` correctly,
-to the single literal segment `..%252fadmin` — but a gateway that decodes the
-path twice recovers `../admin`. Screening the decoded form removes the crate
-from that chain entirely.
-
-Apicurio validates both the joined subject *and* each address component
-independently, because it splits on `/` before encoding — so `../secrets` would
-otherwise become `/groups/../artifacts/secrets` and escape the group boundary
-that is Apicurio's whole multi-tenancy mechanism.
-
-Every Apicurio operation routes through one `artifact_id` constructor that
-performs those checks, so a route added later cannot skip them by calling
-`ArtifactId::from_subject` directly.
-
----
+Subjects must contain 1–512 bytes. The client rejects `.` and `..` path
+segments before and after percent decoding, treating both slash directions
+as separators. Dots within names such as `com.example.Order-value` are valid.
+Apicurio also checks each group and artifact independently.
 
 ## TLS
 
 | | |
 |---|---|
-| Stack | rustls on **aws-lc-rs** — the provider the AWS SDK already links, so a build with every backend has exactly one. `ring`, `openssl`, `openssl-sys` and `native-tls` are banned in `deny.toml` |
-| Key exchange | the hybrid post-quantum group **X25519MLKEM768** is offered first; `tests/tls.rs` asserts it is what a TLS 1.3 server negotiates |
-| Trust | the **operating system's** trust store via the platform verifier, including enterprise-installed roots and the OS's revocation checks |
+| Stack | rustls with aws-lc-rs |
+| Key exchange | TLS 1.3 offers X25519MLKEM768 first |
+| Trust | Operating system trust store via the platform verifier |
 | Private CA | `add_root_certificate` trusts it *in addition to* the OS store; `trust_only_root_certificates` trusts *only* the given roots. Setting both is a `Config` error |
 | Client certificates | `identity(Identity::from_pem(..))` for mutual TLS |
 | Protocol floor | TLS 1.2 (the oldest rustls implements); `require_tls13()` refuses anything older |
-| Refused handshake | `SchemaRegError::Tls` — `is_tls_error()` is true, `is_retryable()` is **false**: an untrusted certificate does not become trusted on the next attempt |
-| Bypass | none. `grep -rn "danger_accept_invalid" src/` returns nothing — not even feature-gated |
+| Refused handshake | `SchemaRegError::Tls` is permanent. Check the certificate and trust roots. |
 
 The default client follows up to three redirects. Token providers disable redirects.
 
@@ -110,7 +78,7 @@ this needs a direct `reqwest` dependency.
 | Oversized subject | 512 bytes |
 | Retry amplification | Bounded attempts, capped delay, `Retry-After` honoured, **jittered** back-off |
 | Connection exhaustion | `max_concurrent_requests` on both REST builders |
-| JSON Schema remote `$ref` | `jsonschema` is built without `resolve-http`, **and** the retriever this crate installs answers only from schemas already fetched via the registry's own `references` list — compilation cannot make outbound requests (no SSRF) |
+| JSON Schema remote `$ref` | Only registry-supplied dependencies are available during validation |
 
 ### How are schema references resolved?
 
@@ -118,11 +86,6 @@ The registry client follows declared subjects and versions. A visited set
 prevents repeated fetches in cycles and diamonds. JSON Schema validation
 uses only supplied documents and declared dependencies. Supply the exact
 URI or relative path. A matching filename in another directory is insufficient.
-
-## Reporting
-
-Open a private security advisory on the GitHub repository. Please do not file a
-public issue for anything that looks exploitable.
 
 ## Short-lived bearer tokens
 
@@ -142,16 +105,38 @@ let registry = ConfluentSchemaRegistry::builder()
     .build_with_token_provider(provider)?;
 ```
 
-Here `issue_registry_token` is application code returning the raw token and a
-`std::time::Duration`. For Confluent Cloud, set `logical_cluster` and optionally
-`identity_pool` on the provider. The client sends only those typed routing fields.
+`issue_registry_token` returns `Result<(String, Duration), schemreg::TokenError>`.
+For Confluent Cloud, set `logical_cluster` and optionally `identity_pool`.
 
-Refresh starts on the first request within 30 seconds of expiry, or halfway
-through a shorter lease. Concurrent callers share the refresh. The default
-deadline is ten seconds. Configure it with `refresh_timeout`. Failures are
-redacted, have no HTTP status and satisfy `is_auth_error()`. A cancelled
-leader wakes waiters. A later request can start a fresh attempt.
+### What happens if token refresh fails?
+
+The client reuses a valid token until its original expiry. It waits up to
+one second before another request can retry renewal. A slow exchange can
+consume the remaining lifetime.
+
+Concurrent requests share one refresh. The first request in the final
+30 seconds or half of the lease, whichever is shorter, starts renewal.
+Set `refresh_timeout` to change the ten-second deadline.
+
+### Which token errors are retryable?
+
+| Exchange outcome | Return |
+|---|---|
+| Credentials rejected, invalid token or TLS refusal | `TokenError::permanent()` |
+| Connection failure, throttling or service outage | `TokenError::transient()` |
+| Application deadline elapsed | `TokenError::timeout()` |
+
+Without a usable token, timeouts and transient failures use the request
+retry budget. Check `is_retryable()` before `is_auth_error()`.
+
+Match `SchemaRegError::Token(detail)` and use `detail.is_timeout()` for
+either deadline. Attach an underlying error with `.with_cause(err)`.
+Only `detail.cause()` exposes it. It may contain secrets, so avoid logging it.
 
 Provider mode requires HTTPS even on loopback, refuses static credentials
 and disables redirects. A 401 or 403 is returned without replay. Prepared
 codec calls do no I/O and cannot trigger refresh.
+
+## Reporting
+
+Report suspected vulnerabilities privately through GitHub security advisories.
