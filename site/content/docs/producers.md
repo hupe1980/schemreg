@@ -1,6 +1,6 @@
 +++
-title = "Producer configuration"
-description = "SchemaResolution and Framing: whether a producer may register schemas, which wire format it emits, and whether the identifier travels in the payload prefix or a Kafka header."
+title = "Kafka producer schema resolution"
+description = "Choose read-only lookup, registration or the latest schema. Send a schema ID or GUID in the Kafka payload or headers."
 weight = 3
 +++
 

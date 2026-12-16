@@ -14,6 +14,7 @@ Run these commands from a checkout with [just](https://just.systems/) installed.
 | Can another language read the output? | `just conformance` | Regenerates fixtures with Docker and verifies both directions |
 | Does the registry support my operation? | `just registry-matrix` | Avro registration, lookup, reads and missing subjects on [six configurations](@/docs/backends.md) |
 | Does the client reject unsafe traffic? | `cargo test --locked --all-features --test tls --test security` | Local TLS handshakes, redirects, input bounds and path validation |
+| Can Glue lookup trigger a write? | `cargo test --locked --features glue --test glue_lookup` | SDK requests against a local server, including access denial and throttling |
 | Can malformed frames panic? | `just fuzz-smoke` | Bounded decoder fuzzing with nightly-2026-11-14 and cargo-fuzz 0.13.2 |
 
 ## What do the fixtures prove?

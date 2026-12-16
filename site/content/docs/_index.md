@@ -6,6 +6,6 @@ template = "section.html"
 page_template = "page.html"
 +++
 
-[Encode your first record](@/docs/quickstart.md), [choose a registry](@/docs/backends.md)
+[Encode your first record](@/docs/quickstart.md), [choose a registry](@/docs/backends.md),
 [configure token refresh](@/docs/security.md#short-lived-bearer-tokens) or [inspect wire bytes](@/docs/wire-formats.md). The [Rust API reference](https://docs.rs/schemreg)
 lists the public types and methods.

@@ -1,6 +1,6 @@
 +++
-title = "Codecs"
-description = "Avro, JSON Schema, and Protobuf codecs for schemreg: serialisation and framing in one step, reader-schema evolution, cross-subject references, and message-type verification."
+title = "Avro, JSON Schema and Protobuf codecs"
+description = "Encode and decode Kafka records in Rust. Resolve Avro references, validate JSON Schema and check Protobuf message types."
 weight = 4
 +++
 
