@@ -2,7 +2,7 @@
 title = "Migrating to 0.10"
 description = "Upgrade path from schemreg 0.9 to 0.10: a cache miss names the schema key or subject to prepare."
 in_search_index = false
-weight = 17
+weight = 19
 [extra]
 legacy = true
 +++

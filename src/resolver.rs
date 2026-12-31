@@ -19,10 +19,12 @@
 //! [`JsonSchemaEncoder`]: crate::JsonSchemaEncoder
 //! [`ProtobufSchemaEncoder`]: crate::ProtobufSchemaEncoder
 
-use crate::contract::{Direction, RulePolicy};
+use crate::contract::{Direction, Records, RulePolicy};
 use crate::error::{Result, SchemaRegError, error_code};
+use crate::rules::CompiledRules;
 use crate::traits::SchemaRegistryClient;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::types::{Schema, SchemaGuid, SchemaId, SchemaKey, SchemaReference, SchemaType};
 
@@ -93,9 +95,13 @@ pub enum SchemaResolution {
     /// message indexes depend on declaration order. Use LookupOnly for
     /// imported schemas. Opaque bytes remain the caller's responsibility.
     ///
-    /// Unlike the other two modes this is resolved once per subject and then
-    /// cached; call [`invalidate_subject`] on the encoder to pick up a newer
-    /// version without restarting.
+    /// Unlike the other two modes the answer can change, so it is looked up
+    /// again once it is older than the builder's `latest_ttl`
+    /// ([`DEFAULT_LATEST_TTL`], one minute). `encode` and `prepare` do that; if
+    /// the registry is unavailable they keep the version already in use. The
+    /// synchronous `try_encode` never fetches, so a producer that only calls
+    /// it follows new versions by calling `prepare` from time to time.
+    /// [`invalidate_subject`] forces the next lookup immediately.
     ///
     /// [`invalidate_subject`]: crate::AvroSchemaEncoder::invalidate_subject
     UseLatestVersion,
@@ -174,6 +180,10 @@ impl Framing {
     }
 }
 
+/// How long a producer following the latest version trusts its last lookup:
+/// one minute, the default of Confluent's Java client (`latest.cache.ttl.sec`).
+pub const DEFAULT_LATEST_TTL: Duration = Duration::from_secs(60);
+
 // ── Resolution ────────────────────────────────────────────────────────────
 
 /// Whatever identifiers the registry reported for a subject.
@@ -192,15 +202,61 @@ pub(crate) fn subject_resolution_cancelled(subject: &String) -> SchemaRegError {
 }
 
 /// The data-contract settings every encoder carries.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ContractPolicy {
     pub(crate) rules: RulePolicy,
+    /// What the encoder can show a rule.
+    pub(crate) records: Records,
     /// Properties selecting the version under
     /// [`SchemaResolution::UseLatestWithMetadata`].
     pub(crate) latest_metadata: Vec<(String, String)>,
+    /// How long a latest-version answer is trusted.
+    pub(crate) latest_ttl: Duration,
+}
+
+impl Default for ContractPolicy {
+    fn default() -> Self {
+        Self {
+            rules: RulePolicy::default(),
+            records: Records::Opaque,
+            latest_metadata: Vec::new(),
+            latest_ttl: DEFAULT_LATEST_TTL,
+        }
+    }
 }
 
 impl ContractPolicy {
+    /// The defaults of an encoder that can show a rule `records`.
+    #[cfg_attr(
+        not(any(feature = "avro", feature = "json", feature = "protobuf")),
+        allow(dead_code)
+    )]
+    pub(crate) fn for_records(records: Records) -> Self {
+        Self {
+            records,
+            ..Self::default()
+        }
+    }
+
+    /// The refresh age of an encoder's subject cache. An exact schema's
+    /// identifier never changes; only "latest" does.
+    #[cfg_attr(
+        not(any(
+            feature = "confluent",
+            feature = "avro",
+            feature = "json",
+            feature = "protobuf"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn refresh_age(&self, resolution: SchemaResolution) -> Option<Duration> {
+        matches!(
+            resolution,
+            SchemaResolution::UseLatestVersion | SchemaResolution::UseLatestWithMetadata
+        )
+        .then_some(self.latest_ttl)
+    }
+
     /// `build()`-time check: metadata selection needs at least one property.
     pub(crate) fn validate(&self, resolution: SchemaResolution) -> Result<()> {
         if resolution == SchemaResolution::UseLatestWithMetadata && self.latest_metadata.is_empty()
@@ -218,7 +274,7 @@ impl ContractPolicy {
 ///
 /// Callers wrap this in their own bounded, coalescing cache; it performs the
 /// round-trips unconditionally.
-#[cfg(any(feature = "confluent", feature = "protobuf", test))]
+#[cfg(any(feature = "confluent", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
     registry: &C,
@@ -241,13 +297,28 @@ pub(crate) async fn resolve_schema_key<C: SchemaRegistryClient>(
         contract,
     )
     .await
-    .map(|(key, _)| key)
+    .map(|resolved| resolved.key)
 }
 
-/// `resolve_schema_key`, also returning the subject's latest registered
-/// schema under [`SchemaResolution::UseLatestVersion`] — the schema the frame
-/// names, which an encoder whose wire format is not self-describing (Avro)
-/// must serialise with.
+/// What an encoder learns by resolving a subject.
+pub(crate) struct ResolvedSubject {
+    /// The identifier to frame with.
+    pub(crate) key: SchemaKey,
+    /// The subject's latest registered schema, under
+    /// [`SchemaResolution::UseLatestVersion`]: the schema the frame names,
+    /// which an encoder whose wire format is not self-describing (Avro) must
+    /// serialise with.
+    #[cfg_attr(not(any(feature = "avro", feature = "json")), allow(dead_code))]
+    pub(crate) latest: Option<Arc<Schema>>,
+    /// The conditions every record must meet.
+    #[cfg_attr(
+        not(any(feature = "avro", feature = "json", feature = "protobuf")),
+        allow(dead_code)
+    )]
+    pub(crate) rules: CompiledRules,
+}
+
+/// Resolve `subject` to its identifier, latest schema and rules.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
     registry: &C,
@@ -258,7 +329,7 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
     schema_type: SchemaType,
     references: &[SchemaReference],
     contract: &ContractPolicy,
-) -> Result<(SchemaKey, Option<Arc<Schema>>)> {
+) -> Result<ResolvedSubject> {
     let mut latest_schema = None;
     // The schema the frame will name, for its data-contract rules.
     let mut writer: Option<Arc<Schema>> = None;
@@ -336,22 +407,30 @@ pub(crate) async fn resolve_subject_schema<C: SchemaRegistryClient>(
     // behind `CachedSchemaRegistry`.
     //
     // The same fetch reveals the registered version's data-contract rules, so
-    // it also runs whenever rules would be refused.
+    // it also runs whenever rules are enforced.
     let needs_fetch = writer.is_none()
         && ((framing == Framing::SchemaGuid && resolved.guid.is_none())
-            || contract.rules == RulePolicy::Refuse);
+            || contract.rules == RulePolicy::Enforce);
     if needs_fetch && let Some(id) = resolved.id {
         let fetched = registry.get_schema_by_id(id).await?;
         resolved.guid = resolved.guid.or(fetched.guid);
         writer = Some(fetched);
     }
-    if let Some(writer) = &writer {
-        contract
-            .rules
-            .check(writer, Some(subject), Direction::Write)?;
-    }
+    let rules = match &writer {
+        Some(writer) => {
+            contract
+                .rules
+                .prepare(writer, Some(subject), Direction::Write, contract.records)
+                .await?
+        }
+        None => CompiledRules::default(),
+    };
 
-    Ok((framing.select(&resolved, subject)?, latest_schema))
+    Ok(ResolvedSubject {
+        key: framing.select(&resolved, subject)?,
+        latest: latest_schema,
+        rules,
+    })
 }
 
 #[cfg(test)]

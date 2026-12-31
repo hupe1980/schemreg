@@ -2,10 +2,10 @@
 //! derived automatically from the descriptor.
 //!
 //! ```bash
-//! cargo run --example protobuf_roundtrip --features protobuf
+//! cargo run --example protobuf_roundtrip --features protobuf,testing
 //! ```
 //!
-//! Uses a stub in-memory registry and `prost_reflect::DynamicMessage`, so it
+//! Uses `InMemoryRegistry` and `prost_reflect::DynamicMessage`, so it
 //! runs with no Kafka, no Schema Registry, and no `prost-build` step. A
 //! generated `prost` struct takes exactly the same code path — swap
 //! `DynamicMessage` for `MyMessage` and `descriptor(..)` for
@@ -19,21 +19,14 @@
 //! from the descriptor, so reordering messages in the `.proto` cannot desync it
 //! from the call site.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use parking_lot::Mutex;
 use prost_reflect::prost_types::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     field_descriptor_proto,
 };
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, Value};
+use schemreg::EncodeTarget;
 use schemreg::protobuf::{ProtobufSchemaDecoder, ProtobufSchemaEncoder, message_index_path};
-use schemreg::{
-    EncodeTarget, Result, Schema, SchemaId, SchemaReference, SchemaRegistryClient, SchemaType,
-    SchemaVersion,
-};
+use schemreg::testing::InMemoryRegistry;
 
 /// The `.proto` as the registry stores it. Message ordering is load-bearing:
 /// it is what the message-index path indexes into.
@@ -52,44 +45,6 @@ message Invoice {               // top-level 1    → index [1]
   }
 }
 "#;
-
-// ── Stub registry ─────────────────────────────────────────────────────────
-
-#[derive(Default)]
-struct StubRegistry {
-    schemas: Mutex<HashMap<SchemaId, Schema>>,
-    next_id: AtomicU32,
-}
-
-impl SchemaRegistryClient for StubRegistry {
-    async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-        self.schemas
-            .lock()
-            .get(&id)
-            .map(|s| Arc::new(s.clone()))
-            .ok_or_else(|| schemreg::SchemaRegError::api(40403, format!("schema {id} not found")))
-    }
-    async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
-        Err(schemreg::SchemaRegError::not_supported("stub"))
-    }
-    async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
-        Err(schemreg::SchemaRegError::not_supported("stub"))
-    }
-    async fn register_schema(
-        &self,
-        subject: &str,
-        schema: &str,
-        schema_type: SchemaType,
-        _refs: &[SchemaReference],
-    ) -> Result<SchemaId> {
-        let id = SchemaId::from(self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
-        self.schemas
-            .lock()
-            .insert(id, Schema::new(id, schema_type, schema));
-        println!("  registry: registered {subject} as schema id {id}");
-        Ok(id)
-    }
-}
 
 // ── Descriptor plumbing (a prost-build step would replace all of this) ────
 
@@ -148,7 +103,7 @@ fn hex(bytes: &[u8]) -> String {
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let pool = pool();
-    let registry = Arc::new(StubRegistry::default());
+    let registry = InMemoryRegistry::new();
 
     println!("=== Protobuf round-trip with derived message-index paths ===\n");
 
@@ -161,7 +116,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
 
     let encoder = ProtobufSchemaEncoder::builder()
-        .registry(Arc::clone(&registry))
+        .registry(registry.clone())
         .schema(PROTO_SOURCE)
         .descriptor(order_desc.clone())
         .build()?;
@@ -175,7 +130,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("  framed: {}", hex(&framed));
     println!("          ^^ magic  ^^^^^^^^^^^ id     ^^ index (single byte!)");
 
-    let decoder = ProtobufSchemaDecoder::new(Arc::clone(&registry));
+    let decoder = ProtobufSchemaDecoder::new(registry.clone());
     let unframed = decoder.unframe(&framed)?;
     let decoded = DynamicMessage::decode(order_desc.clone(), unframed.payload.clone())?;
     println!(
@@ -193,7 +148,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
 
     let line_encoder = ProtobufSchemaEncoder::builder()
-        .registry(Arc::clone(&registry))
+        .registry(registry.clone())
         .schema(PROTO_SOURCE)
         .descriptor(line_desc.clone())
         .build()?;
@@ -223,7 +178,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("--- Wrong-type protection ---");
     let invoice_desc = descriptor(&pool, "shop.Invoice");
     let invoice_encoder = ProtobufSchemaEncoder::builder()
-        .registry(Arc::clone(&registry))
+        .registry(registry.clone())
         .schema(PROTO_SOURCE)
         .descriptor(invoice_desc.clone())
         .build()?;
@@ -235,7 +190,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let strict = ProtobufSchemaDecoder::builder()
-        .registry(Arc::clone(&registry))
+        .registry(registry.clone())
         .expected_descriptor(order_desc)
         .build()?;
     match strict.unframe(&invoice_framed) {

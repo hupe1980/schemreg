@@ -211,7 +211,10 @@ async fn the_confluent_client_speaks_the_contract_wire_format() {
             "ruleSet": {"domainRules": [{
                 "name": "checkId", "kind": "CONDITION", "mode": "WRITE", "type": "CEL",
                 "expr": "message.id > 0", "onFailure": "DLQ", "futureField": [1, 2]
-            }]}
+            }], "encodingRules": [{
+                "name": "encryptAll", "kind": "TRANSFORM", "mode": "WRITEREAD",
+                "type": "ENCRYPT_PAYLOAD"
+            }], "enableAt": "CLIENT"}
         })))
         .mount(&server)
         .await;
@@ -228,7 +231,8 @@ async fn the_confluent_client_speaks_the_contract_wire_format() {
         .and(path("/subjects/orders-value/versions"))
         .and(body_partial_json(serde_json::json!({
             "metadata": {"properties": {"application.major.version": "2"}},
-            "ruleSet": {"domainRules": [{"name": "checkId", "kind": "CONDITION", "mode": "WRITE", "type": "CEL"}]}
+            "ruleSet": {"domainRules": [{"name": "checkId", "kind": "CONDITION", "mode": "WRITE", "type": "CEL"}],
+                "encodingRules": [{"name": "encryptAll", "type": "ENCRYPT_PAYLOAD"}], "enableAt": "CLIENT"}
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 5})))
         .mount(&server)
@@ -239,7 +243,10 @@ async fn the_confluent_client_speaks_the_contract_wire_format() {
         .build()
         .unwrap();
     let schema = client.get_schema_by_id(SchemaId::new(1)).await.unwrap();
-    let rule = &schema.rule_set.as_ref().unwrap().domain_rules[0];
+    let rules = schema.rule_set.as_ref().unwrap();
+    assert_eq!(rules.encoding_rules[0].name, "encryptAll");
+    assert_eq!(rules.enable_at.as_deref(), Some("CLIENT"));
+    let rule = &rules.domain_rules[0];
     assert_eq!(
         (
             rule.kind.clone(),
@@ -265,12 +272,19 @@ async fn the_confluent_client_speaks_the_contract_wire_format() {
     assert_eq!(pinned.version.map(|v| v.as_i32()), Some(3));
 
     let metadata = ContractMetadata::with_properties([("application.major.version", "2")]);
-    let rules = RuleSet::domain([Rule::new(
+    let mut rules = RuleSet::domain([Rule::new(
         "checkId",
         RuleKind::Condition,
         RuleMode::Write,
         "CEL",
     )]);
+    rules.encoding_rules.push(Rule::new(
+        "encryptAll",
+        RuleKind::Transform,
+        RuleMode::WriteRead,
+        "ENCRYPT_PAYLOAD",
+    ));
+    rules.enable_at = Some("CLIENT".into());
     let id = client
         .register_schema_with_contract(
             "orders-value",
@@ -329,12 +343,12 @@ async fn oversized_rule_sets_are_rejected_and_never_cached() {
 
 #[cfg(all(feature = "confluent", feature = "json", feature = "protobuf"))]
 #[tokio::test]
-async fn every_encoder_refuses_and_decoders_that_fetch_the_writer_refuse_read_rules() {
+async fn every_encoder_refuses_write_rules_and_every_decoder_read_rules() {
     use prost_reflect::DescriptorPool;
     use prost_reflect::prost_types::Timestamp;
     use schemreg::{
         ConfluentSchemaEncoder, JsonSchemaDecoder, JsonSchemaEncoder, ProtobufSchemaDecoder,
-        ProtobufSchemaEncoder,
+        ProtobufSchemaEncoder, SchemaMetadata, WireFormatDecoder,
     };
 
     const JSON: &str = r#"{"type":"object"}"#;
@@ -445,10 +459,26 @@ async fn every_encoder_refuses_and_decoders_that_fetch_the_writer_refuse_read_ru
         .unwrap_err();
     assert!(err.is_rule_refused(), "{err}");
 
-    // Documented limitation: decoders that never fetch the writer schema
-    // cannot see read rules.
+    // Validation is not what makes a decoder look: the default one refuses too.
     let plain = JsonSchemaDecoder::new(readable.clone());
-    assert!(plain.decode::<serde_json::Value>(bytes).await.is_ok());
+    let err = plain
+        .decode::<serde_json::Value>(bytes.clone())
+        .await
+        .unwrap_err();
+    assert!(err.is_rule_refused(), "{err}");
+    let raw = WireFormatDecoder::confluent(readable.clone());
+    assert!(raw.decode(&bytes).await.unwrap_err().is_rule_refused());
+    // Opting out hands the rules over with the payload.
+    let message = raw
+        .rule_policy(RulePolicy::Ignore)
+        .decode(&bytes)
+        .await
+        .unwrap();
+    let Some(SchemaMetadata::Confluent(schema)) = message.schema_metadata else {
+        panic!("schema expected");
+    };
+    assert!(schema.rule_set.is_some());
+
     let proto_writer = ProtobufSchemaEncoder::builder()
         .registry(readable.clone())
         .schema(PROTO)
@@ -459,13 +489,38 @@ async fn every_encoder_refuses_and_decoders_that_fetch_the_writer_refuse_read_ru
         )
         .build()
         .unwrap();
-    let bytes = proto_writer
+    let proto_bytes = proto_writer
         .encode(&Timestamp::default(), "p", side, ())
         .await
         .unwrap();
+    let strict = ProtobufSchemaDecoder::new(readable.clone());
+    let err = strict.decode::<Timestamp>(&proto_bytes).await.unwrap_err();
+    assert!(err.is_rule_refused(), "{err}");
     assert!(
-        ProtobufSchemaDecoder::new(readable)
-            .decode::<Timestamp>(bytes)
-            .is_ok()
+        strict
+            .try_decode::<Timestamp>(&proto_bytes)
+            .unwrap_err()
+            .is_not_cached(),
+        "a refusal is not cached as permission"
     );
+
+    // `Ignore` needs no schema, so it makes no request, warm or cold.
+    let before = readable.counters().total_attempts();
+    let json = JsonSchemaDecoder::builder()
+        .registry(readable.clone())
+        .rule_policy(RulePolicy::Ignore)
+        .build()
+        .unwrap();
+    json.decode::<serde_json::Value>(bytes.clone())
+        .await
+        .unwrap();
+    json.try_decode::<serde_json::Value>(bytes).unwrap();
+    let proto = ProtobufSchemaDecoder::builder()
+        .registry(readable.clone())
+        .rule_policy(RulePolicy::Ignore)
+        .build()
+        .unwrap();
+    proto.decode::<Timestamp>(&proto_bytes).await.unwrap();
+    proto.try_decode::<Timestamp>(&proto_bytes).unwrap();
+    assert_eq!(readable.counters().total_attempts(), before);
 }

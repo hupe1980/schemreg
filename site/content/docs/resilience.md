@@ -1,7 +1,7 @@
 +++
 title = "Schema registry retries and error handling"
 description = "Handle timeouts, throttling and credential failures in Rust with RetryPolicy and is_retryable() for Confluent, Apicurio and AWS Glue."
-weight = 8
+weight = 9
 +++
 
 Confluent and Apicurio clients retry transient HTTP failures. Check
@@ -37,6 +37,34 @@ let registry = ConfluentSchemaRegistry::builder()
 Defaults: 3 retries, 100 ms base, doubling, capped at 60 s. Use
 `RetryPolicy::none()` when the calling layer already retries, so the two do not
 multiply.
+
+## Can the client fail over to another registry node?
+
+Yes. Give either REST builder every address of the same registry:
+
+```rust,ignore
+let registry = ConfluentSchemaRegistry::builder()
+    .urls(["https://registry-a.example.com", "https://registry-b.example.com"])
+    .build()?;
+```
+
+`from_env()` accepts the same as a comma-separated list, as in the Confluent
+clients.
+
+- A transport failure or a 5xx moves the request to the next endpoint at once.
+  The back-off starts only when all of them have failed, so each attempt of the
+  retry budget tries every endpoint.
+- HTTP 429 and other 4xx answers come from a working registry and never cause a
+  switch.
+- The endpoint that last answered is used first from then on. Requests are not
+  spread across the list.
+- With more than one endpoint, connecting is limited to 5 seconds unless you
+  set `connect_timeout`.
+- Every endpoint must pass the same HTTPS and credential checks, because each
+  can receive your credentials.
+
+List only nodes that share one schema store. Two independent registries assign
+the same ID to different schemas.
 
 ## Jitter
 

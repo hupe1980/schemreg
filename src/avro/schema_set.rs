@@ -211,6 +211,11 @@ impl ResolvedAvroSchema {
             .map_err(|e| SchemaRegError::wire_format(format!("Avro serialization failed: {e}")))
     }
 
+    /// The schema, then every definition it depends on.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &AvroSchema> {
+        std::iter::once(&self.root).chain(&self.schemata)
+    }
+
     /// Decode `bytes` written with this schema, optionally resolving to
     /// `reader`.
     ///

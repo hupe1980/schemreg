@@ -9,12 +9,11 @@ weight = 1
 From a checkout, run this offline example. It uses a pre-registered Avro order in memory.
 
 ```sh
-cargo run --locked --features avro --example first_record
+cargo run --locked --features avro,testing --example first_record
 ```
 
-The example uses schema ID 42 for both prefix and header framing. It recovers
-from cold encoder and decoder caches without registering a schema. No broker
-or credentials needed.
+It frames one record with a payload prefix and one with a Kafka header, and
+recovers from cold caches. It needs no broker or credentials.
 
 **Choose permissions first.** The default producer can register schemas.
 Use `SchemaResolution::LookupOnly` when another team owns registration.
@@ -22,8 +21,7 @@ Call `prepare` during startup to catch a missing registration before sending.
 
 ## Install
 
-Everything is opt-in. The default feature set pulls in no transport stack at
-all, so pick the backend and the codec you need.
+Everything is opt-in. Pick the registry client and the codec you need.
 
 ```sh
 cargo add schemreg --features confluent,avro
@@ -38,16 +36,18 @@ cargo add schemreg --features confluent,avro
 | `avro` | Avro encode/decode with transitive schema-reference resolution |
 | `json` | JSON Schema validate/serialise, with cross-subject `$ref` resolution |
 | `protobuf` | Protobuf encode/decode with descriptor-derived message-index paths |
+| `cel` | [Data-contract](@/docs/data-contracts.md) CEL conditions in the Avro, JSON and Protobuf codecs |
+| `protobuf-dynamic` | Protobuf decode without generated types, compiled from the registered `.proto` and its imports |
+| `testing` | [In-memory registry](@/docs/test-registry.md) for your own tests |
 
-The codecs are independent of the transport features: pair the Avro codec with
-an Apicurio client, or use the Glue framing with no AWS SDK at all.
+Codecs and clients combine freely: Avro with Apicurio, or Glue framing without
+the AWS SDK.
 
 Use Rust 1.94.1 or later. Building the REST clients requires a C toolchain.
 
 ## Frame and unframe, with no registry
 
-The wire codecs need nothing but the core crate. This is the whole of the
-Confluent v0 format:
+The wire codecs need nothing but the core crate:
 
 ```rust
 use schemreg::{SchemaId, decode_wire_format, encode_wire_format};
@@ -60,7 +60,6 @@ assert_eq!(&framed[..5], &[0x00, 0, 0, 0, 42]);
 let (key, payload) = decode_wire_format(&framed)?;
 assert_eq!(key.as_id(), Some(SchemaId::new(42)));
 assert_eq!(payload, b"serialised-avro-bytes");
-
 ```
 
 Decoding returns a [`SchemaKey`] rather than a bare ID because the *producer*
@@ -119,7 +118,6 @@ let (id, payload) = decode_glue_wire_format(&framed)?;
 
 assert_eq!(id, version_id);
 assert_eq!(payload, b"avro bytes");
-
 ```
 
 For SDK access, enable `glue` and add `aws-config` to your application.
@@ -146,24 +144,30 @@ let registry = ConfluentSchemaRegistryBuilder::from_env()?.build()?;
 let registry = ApicurioSchemaRegistryBuilder::from_env()?.build()?;
 ```
 
+The URL variable accepts a comma-separated list of endpoints for
+[failover](@/docs/resilience.md#can-the-client-fail-over-to-another-registry-node).
+
 ## Runnable examples
 
-Every example in the repository runs without a live registry, against an
-in-memory stub, and all of them are executed in CI:
+Every example in the repository runs without a live registry, and all of them
+are executed in CI:
 
 ```sh
-cargo run --example first_record           --features avro
-cargo run --example schema_resolution      --features confluent
-cargo run --example confluent_encode_decode
+cargo run --example first_record            --features avro,testing
+cargo run --example schema_resolution       --features confluent,testing
+cargo run --example confluent_encode_decode --features confluent,testing
 cargo run --example schema_guid_and_headers
 cargo run --example protobuf_wire_format
-cargo run --example avro_roundtrip         --features avro
-cargo run --example avro_references        --features avro
-cargo run --example json_roundtrip         --features json
-cargo run --example protobuf_roundtrip     --features protobuf
-cargo run --example glue_roundtrip         --features glue
-cargo run --example apicurio_roundtrip     --features apicurio
+cargo run --example avro_roundtrip          --features avro,testing
+cargo run --example avro_references         --features avro,testing
+cargo run --example json_roundtrip          --features json,testing
+cargo run --example protobuf_roundtrip      --features protobuf,testing
+cargo run --example data_contract_rules     --features avro,cel,testing
+cargo run --example glue_roundtrip          --features glue
+cargo run --example apicurio_roundtrip      --features apicurio,testing
 cargo run --example custom_backend
+cargo run --manifest-path examples/krafka/Cargo.toml
+cargo run --manifest-path examples/rdkafka/Cargo.toml
 ```
 
 ## When a record fails

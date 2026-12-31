@@ -230,6 +230,7 @@ impl<C: SchemaRegistryClient> fmt::Debug for ConfluentSchemaEncoder<C> {
 }
 
 /// Builder for [`ConfluentSchemaEncoder`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct ConfluentSchemaEncoderBuilder<C> {
     registry: Option<C>,
     schema: Option<String>,
@@ -286,16 +287,14 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
     /// Confluent Platform 8 introduced. Confluent's own header serializer
     /// always writes a GUID, so pair it with [`Framing::SchemaGuid`] for
     /// interoperability.
-    #[must_use]
     pub fn placement(mut self, placement: SchemaIdPlacement) -> Self {
         self.placement = placement;
         self
     }
 
     /// What to do with a schema whose data-contract rules apply on write
-    /// (default: [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)). See
+    /// (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)). See
     /// [`contract`](crate::contract).
-    #[must_use]
     pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
         self.contract.rules = policy;
         self
@@ -303,7 +302,6 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
 
     /// A metadata property selecting the version under
     /// [`SchemaResolution::UseLatestWithMetadata`]; repeat for several.
-    #[must_use]
     pub fn latest_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.contract
             .latest_metadata
@@ -311,9 +309,20 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
         self
     }
 
+    /// How long [`SchemaResolution::UseLatestVersion`] and
+    /// [`UseLatestWithMetadata`](SchemaResolution::UseLatestWithMetadata) trust
+    /// their last lookup (default:
+    /// [`DEFAULT_LATEST_TTL`](crate::DEFAULT_LATEST_TTL), one minute). The
+    /// first `encode` or `prepare` after that asks the registry again, and
+    /// keeps the current version if it is unavailable. `Duration::MAX` never
+    /// asks again. The other modes ignore this setting.
+    pub fn latest_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.contract.latest_ttl = ttl;
+        self
+    }
+
     /// The record name for the `RecordName` and `TopicRecordName` subject
     /// strategies; `TopicName` ignores it.
-    #[must_use]
     pub fn record_name(mut self, name: impl Into<String>) -> Self {
         self.record_name = Some(name.into());
         self
@@ -321,7 +330,6 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
 
     /// Bound the `subject → identifier` cache (default:
     /// [`DEFAULT_CACHE_CAPACITY`]). Values below 1 are clamped to 1.
-    #[must_use]
     pub fn cache_capacity(mut self, capacity: usize) -> Self {
         self.cache_capacity = capacity;
         self
@@ -366,6 +374,7 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
     /// Build the encoder.
     pub fn build(self) -> Result<ConfluentSchemaEncoder<C>> {
         self.contract.validate(self.resolution)?;
+        let refresh_age = self.contract.refresh_age(self.resolution);
         let registry = self.registry.ok_or_else(|| {
             SchemaRegError::config("ConfluentSchemaEncoder: registry must be set")
         })?;
@@ -388,7 +397,8 @@ impl<C: SchemaRegistryClient> ConfluentSchemaEncoderBuilder<C> {
                 Some(self.cache_capacity.max(1)),
                 subject_resolution_cancelled,
             )
-            .named("confluent.encoder.subject"),
+            .named("confluent.encoder.subject")
+            .refresh_after(refresh_age),
         })
     }
 }

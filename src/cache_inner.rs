@@ -21,6 +21,20 @@
 //!    always hits the backend (a newer version may exist at any moment) but the
 //!    schema it returns is worth caching under its immutable ID.
 //!
+//! # Refreshing mutable answers
+//!
+//! Most keys here name immutable things and never expire. A producer that
+//! follows the *latest* version does not: its cache is built with
+//! [`refresh_after`](InMemoryCache::refresh_after). An older entry is then
+//! re-fetched by the next asynchronous call, and two rules keep that from
+//! costing availability:
+//!
+//! - a retryable failure keeps the old entry for another period, because a
+//!   registry outage must not stop a producer that was working;
+//! - the synchronous [`get`](InMemoryCache::get) ignores age entirely, because
+//!   its callers cannot fetch and an entry that vanished on a timer would fail
+//!   records in a hook that has no way to recover.
+//!
 //! # Invalidation races
 //!
 //! An `invalidate()` that lands *while* a fetch for that key is in flight must
@@ -47,9 +61,11 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tracing::{Instrument, debug, field};
 
 use crate::stats::{CacheStats, Counters};
@@ -70,9 +86,16 @@ struct InFlight<V> {
 /// can never disagree about which keys exist, because nothing can observe them
 /// between two separate lock acquisitions.
 struct Store<K, V> {
-    entries: HashMap<K, Arc<V>>,
+    entries: HashMap<K, Entry<V>>,
     /// Insertion order, oldest first. Only populated when bounded.
     order: VecDeque<K>,
+}
+
+/// A cached value and when it was last confirmed.
+struct Entry<V> {
+    value: Arc<V>,
+    /// Set only by a cache with a refresh age, so the others never read a clock.
+    stored: Option<Instant>,
 }
 
 /// Generic bounded, coalescing in-memory cache storing `Arc<V>` keyed by `K`.
@@ -94,6 +117,8 @@ pub(crate) struct InMemoryCache<K, V> {
     store: RwLock<Store<K, V>>,
     /// `None` means unbounded; every construction site in this crate bounds it.
     max_entries: Option<usize>,
+    /// Age beyond which an asynchronous read re-fetches; `None` means never.
+    refresh_after: Option<Duration>,
     next_token: AtomicU64,
     /// Bumped by every `invalidate` / `clear`. Only `insert_if_current` reads
     /// it — see the module docs on why `get_or_fetch` does not.
@@ -122,6 +147,7 @@ where
                 order: VecDeque::with_capacity(capacity),
             }),
             max_entries,
+            refresh_after: None,
             next_token: AtomicU64::new(0),
             invalidation_generation: AtomicU64::new(0),
             in_flight: Mutex::new(HashMap::new()),
@@ -135,6 +161,35 @@ where
     pub(crate) fn named(mut self, name: &'static str) -> Self {
         self.name = name;
         self
+    }
+
+    /// Re-fetch an entry on the first asynchronous read after `age`.
+    #[cfg_attr(
+        not(any(
+            feature = "confluent",
+            feature = "avro",
+            feature = "json",
+            feature = "protobuf"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn refresh_after(mut self, age: Option<Duration>) -> Self {
+        self.refresh_after = age;
+        self
+    }
+
+    fn entry(&self, value: Arc<V>) -> Entry<V> {
+        Entry {
+            value,
+            stored: self.refresh_after.map(|_| Instant::now()),
+        }
+    }
+
+    fn is_due(&self, entry: &Entry<V>) -> bool {
+        match (self.refresh_after, entry.stored) {
+            (Some(age), Some(stored)) => stored.elapsed() >= age,
+            _ => false,
+        }
     }
 
     /// A snapshot of the counters plus the current size and bound.
@@ -190,7 +245,11 @@ where
         allow(dead_code)
     )]
     pub(crate) fn peek(&self, key: &K) -> Option<Arc<V>> {
-        self.store.read().entries.get(key).map(Arc::clone)
+        self.store
+            .read()
+            .entries
+            .get(key)
+            .map(|e| Arc::clone(&e.value))
     }
 
     // ── Invalidation ──────────────────────────────────────────────────────
@@ -235,7 +294,7 @@ where
 
             let doomed: Vec<K> = entries
                 .iter()
-                .filter(|(_, v)| predicate(v.as_ref()))
+                .filter(|(_, e)| predicate(e.value.as_ref()))
                 .map(|(k, _)| k.clone())
                 .collect();
             if doomed.is_empty() {
@@ -307,7 +366,8 @@ where
             );
             return;
         }
-        insert_locked(&mut store, self.max_entries, &self.counters, key, value);
+        let entry = self.entry(value);
+        insert_locked(&mut store, self.max_entries, &self.counters, key, entry);
     }
 
     // ── Coalescing fetch ──────────────────────────────────────────────────
@@ -322,7 +382,28 @@ where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<V>>>,
     {
-        self.get_or_refresh(key, |_| true, |_| fetch()).await
+        if self.refresh_after.is_none() {
+            return self.get_or_refresh(key, |_| true, |_| fetch()).await;
+        }
+        self.get_or_refresh(
+            key,
+            |_| true,
+            |previous| async {
+                match (fetch().await, previous) {
+                    // Storing the same value again restarts its age.
+                    (Err(error), Some(previous)) if error.is_retryable() => {
+                        tracing::warn!(
+                            cache = self.name,
+                            %error,
+                            "refresh failed; keeping the previous entry"
+                        );
+                        Ok(previous)
+                    }
+                    (result, _) => result,
+                }
+            },
+        )
+        .await
     }
 
     /// Keep a stale entry available to the refresh leader, including across
@@ -339,9 +420,15 @@ where
         Fut: std::future::Future<Output = Result<Arc<V>>>,
     {
         // Fast path: a read lock and a refcount bump.
-        if let Some(v) = self.store.read().entries.get(&key).filter(|v| fresh(v)) {
+        if let Some(e) = self
+            .store
+            .read()
+            .entries
+            .get(&key)
+            .filter(|e| !self.is_due(e) && fresh(&e.value))
+        {
             self.counters.hit();
-            return Ok(Arc::clone(v));
+            return Ok(Arc::clone(&e.value));
         }
 
         // Slow path: join an in-flight fetch, or become its leader.
@@ -359,11 +446,15 @@ where
 
             // Re-check: another task may have inserted between the read above
             // and this lock.
-            let previous = self.store.read().entries.get(&key).cloned();
-            if let Some(v) = previous.as_ref().filter(|v| fresh(v)) {
-                self.counters.hit();
-                return Ok(Arc::clone(v));
-            }
+            let previous = {
+                let store = self.store.read();
+                let entry = store.entries.get(&key);
+                if let Some(e) = entry.filter(|e| !self.is_due(e) && fresh(&e.value)) {
+                    self.counters.hit();
+                    return Ok(Arc::clone(&e.value));
+                }
+                entry.map(|e| Arc::clone(&e.value))
+            };
 
             match in_flight.get_mut(&key) {
                 Some(entry) => {
@@ -437,9 +528,9 @@ where
             if let Some(current) = store.entries.get(&key)
                 && previous
                     .as_ref()
-                    .is_none_or(|old| !Arc::ptr_eq(old, current))
+                    .is_none_or(|old| !Arc::ptr_eq(old, &current.value))
             {
-                outcome = Ok(Arc::clone(current));
+                outcome = Ok(Arc::clone(&current.value));
             } else if let Ok(value) = &outcome {
                 debug!(?key, "cache miss — fetched from backend");
                 insert_locked(
@@ -447,7 +538,7 @@ where
                     self.max_entries,
                     &self.counters,
                     key.clone(),
-                    Arc::clone(value),
+                    self.entry(Arc::clone(value)),
                 );
             } else if store.entries.remove(&key).is_some() {
                 store.order.retain(|cached| cached != &key);
@@ -480,7 +571,7 @@ fn insert_locked<K, V>(
     max_entries: Option<usize>,
     counters: &Counters,
     key: K,
-    value: Arc<V>,
+    value: Entry<V>,
 ) where
     K: Hash + Eq + Clone,
 {

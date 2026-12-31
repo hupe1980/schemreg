@@ -381,6 +381,7 @@ mod try_decode {
             .block_on(async {
                 warm.avro.prepare(SchemaId::new(ID)).await.unwrap();
                 warm.json.prepare(SchemaId::new(ID)).await.unwrap();
+                warm.protobuf.prepare(SchemaId::new(ID)).await.unwrap();
             });
         warm
     });
@@ -388,7 +389,7 @@ mod try_decode {
     fn decode_all(record: WireRecord) {
         let _ = WARM.avro.try_decode_value(record.clone());
         let _ = WARM.json.try_decode::<serde_json::Value>(record.clone());
-        let _ = WARM.protobuf.decode::<Timestamp>(record);
+        let _ = WARM.protobuf.try_decode::<Timestamp>(record);
     }
 
     proptest! {

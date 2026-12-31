@@ -1,20 +1,26 @@
 +++
-title = "Kafka serialization in Rust with krafka"
-description = "Encode Kafka records with krafka, decode schema IDs from headers or prefixes, and handle cache misses outside synchronous callbacks."
+title = "Kafka serialization in Rust with krafka and rdkafka"
+description = "Encode Kafka records with krafka or rdkafka, decode schema IDs from headers or prefixes, and handle cache misses outside synchronous callbacks."
 weight = 5
 +++
 
 `schemreg` produces and consumes [`bytes::Bytes`]. It is not a Kafka client and
 never talks to a broker — moving framed bytes to and from a topic is the
-client's job. The examples use [krafka](https://github.com/hupe1980/krafka)
-0.35, a pure-Rust async Kafka client.
+client's job. This page shows [krafka](https://github.com/hupe1980/krafka) 0.44,
+a pure-Rust async client, and
+[rdkafka](https://github.com/fede1024/rust-rdkafka) 0.40. Both have a complete
+program that runs without a broker:
+[examples/krafka](https://github.com/hupe1980/schemreg/blob/main/examples/krafka/src/main.rs)
+and
+[examples/rdkafka](https://github.com/hupe1980/schemreg/blob/main/examples/rdkafka/src/main.rs).
 
 [`bytes::Bytes`]: https://docs.rs/bytes/latest/bytes/struct.Bytes.html
 
 ## Produce: encode, then send
 
-Every encoder takes the record's outbound headers. Encode, then hand the bytes
-and the headers to the producer:
+Every encoder takes the record's outbound headers as a [`RecordHeaders`] list.
+Use a `Vec<(String, Option<Bytes>)>` and convert it for your client. Encode, then
+hand the bytes and the headers to the producer:
 
 ```rust,ignore
 use krafka::producer::Record;
@@ -26,11 +32,19 @@ let encoder = AvroSchemaEncoder::builder()
     .resolution(SchemaResolution::LookupOnly)  // never writes to the registry
     .build()?;
 
-let mut headers = krafka::Headers::new();      // or the inbound headers you forward
+let mut headers: Vec<(String, Option<Bytes>)> = Vec::new();   // or the headers you forward
 let framed = encoder.encode(&order, "orders", EncodeTarget::Value, &mut headers).await?;
-let mut record = Record::new("orders", framed).key("order-1");
-record.headers = headers;
+let record = Record::new("orders", framed).key("order-1").headers(headers.into());
 producer.send(record).await?;
+```
+
+rdkafka's `OwnedHeaders` can only append, so build it from the finished list:
+
+```rust,ignore
+let owned = headers.iter().fold(OwnedHeaders::new(), |all, (key, value)| {
+    all.insert(Header { key, value: value.as_deref() })
+});
+let record = FutureRecord::to("orders").key("order-1").payload(&framed[..]).headers(owned);
 ```
 
 Pass `()` when a record has no headers and the encoder writes a prefix.
@@ -68,9 +82,10 @@ succeeds.
 
 ## Consume: poll, then decode
 
-Hand each record's value and headers to a decoder. `WireRecord::from_headers`
-picks the schema-id header, the last one if repeated, and the decoder reads it
-before falling back to the payload prefix, as Confluent's deserializers do.
+Hand each record's value and headers to a decoder. `WireRecord::from_header_iter`
+takes `(name, Option<value>)` pairs and picks the schema-ID header, the last one if
+repeated. The decoder reads it before the payload prefix, as Confluent's
+deserializers do.
 One consumer therefore reads prefix-framed and header-framed producers alike.
 
 ```rust,ignore
@@ -80,21 +95,23 @@ let decoder = AvroSchemaDecoder::new(Arc::clone(&registry));
 
 for record in consumer.poll(Duration::from_secs(1)).await? {
     let Some(value) = record.value.clone() else { continue };   // tombstone
-    let record = WireRecord::from_headers(EncodeTarget::Value, value, &record.headers);
+    let headers = record.headers.iter().map(|(k, v)| (k, v.map(|v| &v[..])));
+    let record = WireRecord::from_header_iter(EncodeTarget::Value, value, headers);
     let order: Order = decoder.decode(record).await?;
     handle(order);
 }
 ```
 
-`from_headers` accepts any [`RecordHeaders`] list: krafka's
-`Vec<(String, Option<Bytes>)>`, `Vec<(String, Bytes)>` or `Vec<(String, Vec<u8>)>`.
-A null header value carries no ID. For headers borrowed from the record, as
-rdkafka's are, `WireRecord::from_header_iter` takes `(name, Option<value>)` pairs:
+A null header value carries no ID. With rdkafka the pairs come from
+`msg.headers()`:
 
 ```rust,ignore
 let pairs = msg.headers().into_iter().flat_map(|h| h.iter()).map(|h| (h.key, h.value));
 let record = WireRecord::from_header_iter(EncodeTarget::Value, payload, pairs);
 ```
+
+If the headers are already in one of the [`RecordHeaders`] lists,
+`WireRecord::from_headers(target, value, &headers)` is shorter.
 
 Share one `CachedSchemaRegistry` between producer and consumer: subject lookups
 and ID lookups then warm the same cache.
@@ -104,13 +121,15 @@ and ID lookups then warm the same cache.
 ## Inside the client's serializer hooks
 
 krafka's `Serializer<T>` is synchronous and hands over the record's headers.
-Prepare the subject at startup, then use the cache-only `try_encode` inside the hook:
+Prepare the subject at startup, then use the cache-only `try_encode` inside the
+hook. `KrafkaHeaders` is a small newtype that implements [`RecordHeaders`] for
+krafka's `Headers`; copy it from the example:
 
 ```rust,ignore
 impl<T: Serialize, C: SchemaRegistryClient> Serializer<T> for AvroSerializer<C> {
     fn serialize(&self, topic: &str, headers: &mut Headers, value: &T) -> krafka::Result<Bytes> {
         self.encoder
-            .try_encode(value, topic, EncodeTarget::Value, headers)
+            .try_encode(value, topic, EncodeTarget::Value, KrafkaHeaders(headers))
             .map_err(|e| KrafkaError::serialization(e.to_string()))
     }
 }
@@ -160,7 +179,8 @@ Classify with the predicates, not by message text:
 | Auth rejected | `is_auth_error()` after ruling out retryable failures | no |
 | Incompatible or invalid schema | `is_incompatible()`, `is_invalid_schema()` | no |
 | Malformed framing | `is_wire_format_error()` | no — skip the record; it will not decode next time either |
-| Data-contract rules on the schema | `is_rule_refused()` | no — see [Data contracts](@/docs/data-contracts.md) |
+| Record breaks a data-contract condition | `is_rule_violated()` | no — set the record aside |
+| Data-contract rule this crate cannot run | `is_rule_refused()` | no — see [Data contracts](@/docs/data-contracts.md) |
 
 On the consumer side, a record that fails permanently should be skipped (or
 routed to a dead-letter topic) rather than retried, or it stalls its partition.

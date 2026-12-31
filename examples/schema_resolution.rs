@@ -1,7 +1,7 @@
 //! The two producer-side decisions every encoder makes, side by side.
 //!
 //! ```bash
-//! cargo run --example schema_resolution --features confluent
+//! cargo run --example schema_resolution --features confluent,testing
 //! ```
 //!
 //! Before it can write a byte, a producer has to answer:
@@ -14,38 +14,36 @@
 //!    - `SchemaId` *(default)* — `0x00` + 4 bytes, understood everywhere
 //!    - `SchemaGuid` — `0x01` + 16 bytes, Confluent Platform 8 and newer
 //!
-//! …plus a placement choice made per call: `encode` puts the prefix in front of
-//! the payload, `encode_with_header` puts it in a Kafka record header instead.
+//! …plus a placement, set on the builder: `SchemaIdPlacement::Prefix` *(default)*
+//! puts the identifier in front of the payload, `Header` in a Kafka record header.
 //!
 //! The default is the one that writes to your registry. That is the same
 //! default the Confluent Java serdes use, and the same one that quietly creates
 //! a production schema version the first time a developer's local schema drifts
 //! — which is why `LookupOnly` exists and why this example leads with it.
 
-#[cfg(not(feature = "confluent"))]
+#[cfg(not(all(feature = "confluent", feature = "testing")))]
 fn main() {
     eprintln!(
-        "This example requires the `confluent` Cargo feature.\n\
-         Run with:  cargo run --example schema_resolution --features confluent"
+        "This example requires the `confluent` and `testing` Cargo features.\n\
+         Run with:  cargo run --example schema_resolution --features confluent,testing"
     );
 }
 
-#[cfg(feature = "confluent")]
+#[cfg(all(feature = "confluent", feature = "testing"))]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
     use bytes::Bytes;
+    use schemreg::testing::{InMemoryRegistry, Operation};
     use schemreg::{
-        ConfluentSchemaEncoder, EncodeTarget, Framing, Result, Schema, SchemaGuid, SchemaId,
-        SchemaIdPlacement, SchemaReference, SchemaRegistryClient, SchemaResolution, SchemaType,
-        SchemaVersion, decode_schema_id_header, decode_wire_format,
+        ConfluentSchemaEncoder, EncodeTarget, Framing, Result, SchemaIdPlacement, SchemaResolution,
+        SchemaType, decode_schema_id_header, decode_wire_format,
     };
 
     const SCHEMA: &str =
         r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"string"}]}"#;
-    const GUID_TEXT: &str = "8f14e45f-ceea-467a-9575-0b7d1c9b1d8f";
+    /// A newer, compatible version another team registered.
+    const SCHEMA_V2: &str = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"string"},{"name":"note","type":"string","default":""}]}"#;
 
     fn hex(bytes: &[u8]) -> String {
         bytes
@@ -55,70 +53,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .join(" ")
     }
 
-    // ── A stub registry that reports what it was asked ────────────────────
-    //
-    // `writes` counts registrations, which is the number this example is really
-    // about. Replace with `ConfluentSchemaRegistry::builder()…build()?`.
-    struct Stub {
-        /// Whether `orders-value` already holds this exact schema.
-        registered: bool,
-        writes: AtomicU32,
-        reads: AtomicU32,
-    }
-
-    impl Stub {
-        fn new(registered: bool) -> Arc<Self> {
-            Arc::new(Self {
-                registered,
-                writes: AtomicU32::new(0),
-                reads: AtomicU32::new(0),
-            })
-        }
-        fn schema(&self, id: u32) -> Arc<Schema> {
-            let guid: SchemaGuid = GUID_TEXT.parse().unwrap_or(SchemaGuid::from_bytes([0; 16]));
-            Arc::new(Schema::new(id, SchemaType::Avro, SCHEMA).with_guid(guid))
-        }
-    }
-
-    impl SchemaRegistryClient for Stub {
-        async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            Ok(self.schema(id.as_u32()))
-        }
-        async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            Ok(self.schema(77))
-        }
-        async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
-            Ok(self.schema(1))
-        }
-        async fn register_schema(
-            &self,
-            _: &str,
-            _: &str,
-            _: SchemaType,
-            _: &[SchemaReference],
-        ) -> Result<SchemaId> {
-            self.writes.fetch_add(1, Ordering::SeqCst);
-            Ok(SchemaId::new(11))
-        }
-        async fn lookup_schema(
-            &self,
-            _: &str,
-            _: &str,
-            _: SchemaType,
-            _: &[SchemaReference],
-        ) -> Result<Option<Arc<Schema>>> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            Ok(self.registered.then(|| self.schema(22)))
-        }
+    // `InMemoryRegistry` counts every call, and `writes()` is the number this
+    // example is really about. Replace it with
+    // `ConfluentSchemaRegistry::builder()…build()?`.
+    fn registered() -> InMemoryRegistry {
+        InMemoryRegistry::builder()
+            .schema("orders-value", SCHEMA, SchemaType::Avro)
+            .build()
     }
 
     fn encoder(
-        registry: Arc<Stub>,
+        registry: InMemoryRegistry,
         resolution: SchemaResolution,
         framing: Framing,
-    ) -> Result<ConfluentSchemaEncoder<Arc<Stub>>> {
+    ) -> Result<ConfluentSchemaEncoder<InMemoryRegistry>> {
         ConfluentSchemaEncoder::builder()
             .registry(registry)
             .schema(SCHEMA, SchemaType::Avro)
@@ -131,9 +79,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 1. AutoRegister (default) — writes to the registry ────────────────
     println!("=== SchemaResolution::AutoRegister (default) ===");
-    let registry = Stub::new(false);
+    let registry = InMemoryRegistry::new();
     let enc = encoder(
-        Arc::clone(&registry),
+        registry.clone(),
         SchemaResolution::AutoRegister,
         Framing::SchemaId,
     )?;
@@ -145,14 +93,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  identifier:    {key}");
     println!(
         "  registry writes: {}  ← a producer created a schema version",
-        registry.writes.load(Ordering::SeqCst)
+        registry.counters().writes()
     );
 
     // ── 2. LookupOnly — read-only, and loud when it drifts ────────────────
     println!("\n=== SchemaResolution::LookupOnly (schema already registered) ===");
-    let registry = Stub::new(true);
+    let registry = registered();
     let enc = encoder(
-        Arc::clone(&registry),
+        registry.clone(),
         SchemaResolution::LookupOnly,
         Framing::SchemaId,
     )?;
@@ -162,16 +110,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "  registry writes: {}  ← never, whatever the traffic",
-        registry.writes.load(Ordering::SeqCst)
+        registry.counters().writes()
     );
     println!(
         "  registry reads:  {}  ← the per-subject cache collapsed 3 encodes into 1",
-        registry.reads.load(Ordering::SeqCst)
+        registry.counters().attempts(Operation::LookupSchema)
     );
 
     println!("\n=== SchemaResolution::LookupOnly (schema NOT registered) ===");
     let enc = encoder(
-        Stub::new(false),
+        InMemoryRegistry::new(),
         SchemaResolution::LookupOnly,
         Framing::SchemaId,
     )?;
@@ -192,9 +140,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 3. UseLatestVersion — follow the subject's head ───────────────────
     println!("\n=== SchemaResolution::UseLatestVersion ===");
-    let registry = Stub::new(true);
+    let registry = InMemoryRegistry::builder()
+        .schema("orders-value", SCHEMA, SchemaType::Avro)
+        .schema("orders-value", SCHEMA_V2, SchemaType::Avro)
+        .build();
     let enc = encoder(
-        Arc::clone(&registry),
+        registry.clone(),
         SchemaResolution::UseLatestVersion,
         Framing::SchemaId,
     )?;
@@ -215,7 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 4. Framing::SchemaGuid — wire format v1 ───────────────────────────
     println!("\n=== Framing::SchemaGuid (Confluent Platform 8+) ===");
     let enc = encoder(
-        Stub::new(true),
+        registered(),
         SchemaResolution::LookupOnly,
         Framing::SchemaGuid,
     )?;
@@ -233,7 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 5. Header placement — the payload carries no prefix ───────────────
     println!("\n=== SchemaIdPlacement::Header — identifier in a Kafka record header ===");
     let enc = ConfluentSchemaEncoder::builder()
-        .registry(Stub::new(true))
+        .registry(registered())
         .schema(SCHEMA, SchemaType::Avro)
         .resolution(SchemaResolution::LookupOnly)
         .framing(Framing::SchemaGuid)

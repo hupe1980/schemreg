@@ -13,7 +13,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.12", features = ["avro"] }
+//! schemreg = { version = "0.13", features = ["avro"] }
 //! ```
 //!
 //! # Layered model
@@ -106,10 +106,12 @@ use serde::de::DeserializeOwned;
 use self::schema_set::{MAX_REFERENCES, ResolvedAvroSchema, SchemaRole};
 use crate::cache::DEFAULT_CACHE_CAPACITY;
 use crate::cache_inner::InMemoryCache;
+use crate::contract::{Direction, Records};
 use crate::error::{Result, SchemaRegError};
 use crate::resolver::{
     ContractPolicy, Framing, SchemaResolution, resolve_subject_schema, subject_resolution_cancelled,
 };
+use crate::rules::CompiledRules;
 use crate::subject::SubjectNameStrategy;
 use crate::traits::SchemaRegistryClient;
 use crate::types::{EncodeTarget, SchemaId, SchemaKey, SchemaReference, SchemaType};
@@ -197,9 +199,20 @@ struct EncoderEntry {
     /// The schema `key` names, when it writes different bytes than
     /// `avro_schema` — only under [`SchemaResolution::UseLatestVersion`].
     framed_schema: Option<Arc<ResolvedAvroSchema>>,
+    rules: CompiledRules,
 }
 
 impl EncoderEntry {
+    /// Serialise `value` and run the schema's rules on what was written.
+    fn write(&self, value: Value) -> Result<Vec<u8>> {
+        let raw = self.serialize(value)?;
+        if !self.rules.is_empty() {
+            let written = self.framed_schema.as_ref().unwrap_or(&self.avro_schema);
+            self.rules.check_avro(&written.deserialize(&raw, None)?)?;
+        }
+        Ok(raw)
+    }
+
     /// Serialise with exactly the schema the frame names.
     ///
     /// When that is a newer version, the value is first written with the
@@ -273,7 +286,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
     async fn resolve_subject(&self, subject: &str) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get_or_fetch(subject.to_string(), || async {
-                let (key, latest) = resolve_subject_schema(
+                let resolved = resolve_subject_schema(
                     &self.registry,
                     self.resolution,
                     self.framing,
@@ -284,14 +297,17 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
                     &self.contract,
                 )
                 .await?;
-                let framed_schema = match latest {
+                let framed_schema = match resolved.latest {
                     Some(latest) => self.parse_latest(&latest).await?,
                     None => None,
                 };
+                let written = framed_schema.as_ref().unwrap_or(&self.avro_schema);
+                resolved.rules.check_avro_schema(written.all())?;
                 Ok(Arc::new(EncoderEntry {
-                    key,
+                    key: resolved.key,
                     avro_schema: Arc::clone(&self.avro_schema),
                     framed_schema,
+                    rules: resolved.rules,
                 }))
             })
             .await
@@ -477,7 +493,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoder<C> {
         target: EncodeTarget,
         headers: impl RecordHeaders,
     ) -> Result<Bytes> {
-        let raw = entry.serialize(value)?;
+        let raw = entry.write(value)?;
         frame_record(target, self.placement, entry.key, None, raw, headers)
     }
 }
@@ -490,6 +506,7 @@ fn to_avro_value<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
 // ── AvroSchemaEncoderBuilder ──────────────────────────────────────────────
 
 /// Builder for [`AvroSchemaEncoder`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct AvroSchemaEncoderBuilder<C> {
     registry: Option<C>,
     schema: Option<String>,
@@ -514,7 +531,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoderBuilder<C> {
             resolution: SchemaResolution::default(),
             framing: Framing::default(),
             placement: SchemaIdPlacement::Prefix,
-            contract: ContractPolicy::default(),
+            contract: ContractPolicy::for_records(Records::Values),
             cache_capacity: DEFAULT_CACHE_CAPACITY,
         }
     }
@@ -543,16 +560,14 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoderBuilder<C> {
     /// Confluent Platform 8 introduced. Confluent's own header serializer
     /// always writes a GUID, so pair it with [`Framing::SchemaGuid`] for
     /// interoperability.
-    #[must_use]
     pub fn placement(mut self, placement: SchemaIdPlacement) -> Self {
         self.placement = placement;
         self
     }
 
     /// What to do with a schema whose data-contract rules apply on write
-    /// (default: [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)). See
+    /// (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)). See
     /// [`contract`](crate::contract).
-    #[must_use]
     pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
         self.contract.rules = policy;
         self
@@ -560,11 +575,22 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoderBuilder<C> {
 
     /// A metadata property selecting the version under
     /// [`SchemaResolution::UseLatestWithMetadata`]; repeat for several.
-    #[must_use]
     pub fn latest_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.contract
             .latest_metadata
             .push((key.into(), value.into()));
+        self
+    }
+
+    /// How long [`SchemaResolution::UseLatestVersion`] and
+    /// [`UseLatestWithMetadata`](SchemaResolution::UseLatestWithMetadata) trust
+    /// their last lookup (default:
+    /// [`DEFAULT_LATEST_TTL`](crate::DEFAULT_LATEST_TTL), one minute). The
+    /// first `encode` or `prepare` after that asks the registry again, and
+    /// keeps the current version if it is unavailable. `Duration::MAX` never
+    /// asks again. The other modes ignore this setting.
+    pub fn latest_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.contract.latest_ttl = ttl;
         self
     }
 
@@ -660,6 +686,7 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoderBuilder<C> {
     /// or if the schema string is not valid Avro JSON.
     pub fn build(self) -> Result<AvroSchemaEncoder<C>> {
         self.contract.validate(self.resolution)?;
+        let refresh_age = self.contract.refresh_age(self.resolution);
         let registry = self
             .registry
             .ok_or_else(|| SchemaRegError::config("AvroSchemaEncoder: registry must be set"))?;
@@ -684,7 +711,8 @@ impl<C: SchemaRegistryClient> AvroSchemaEncoderBuilder<C> {
                 Some(self.cache_capacity.max(1)),
                 subject_resolution_cancelled,
             )
-            .named("avro.encoder.subject"),
+            .named("avro.encoder.subject")
+            .refresh_after(refresh_age),
         })
     }
 }
@@ -729,7 +757,7 @@ pub struct AvroSchemaDecoder<C> {
     registry: C,
     /// Reader schema and its dependencies, when schema resolution is wanted.
     reader_schema: Option<Arc<ResolvedAvroSchema>>,
-    schema_cache: InMemoryCache<SchemaKey, ResolvedAvroSchema>,
+    schema_cache: InMemoryCache<SchemaKey, Writer>,
     rules: crate::RulePolicy,
 }
 
@@ -739,6 +767,26 @@ impl<C> std::fmt::Debug for AvroSchemaDecoder<C> {
             .field("has_reader_schema", &self.reader_schema.is_some())
             .field("cached_schemas", &self.schema_cache.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// A writer schema and the rules to run on what it wrote.
+struct Writer {
+    schema: ResolvedAvroSchema,
+    rules: CompiledRules,
+}
+
+impl Writer {
+    /// Rules name the writer's fields, so they run before schema resolution.
+    fn read(&self, payload: &[u8], reader: Option<&ResolvedAvroSchema>) -> Result<Value> {
+        if !self.rules.is_empty() {
+            let written = self.schema.deserialize(payload, None)?;
+            self.rules.check_avro(&written)?;
+            if reader.is_none() {
+                return Ok(written);
+            }
+        }
+        self.schema.deserialize(payload, reader)
     }
 }
 
@@ -763,7 +811,7 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
                 avro_schema_lookup_cancelled,
             )
             .named("avro.decoder.schema"),
-            rules: crate::RulePolicy::Refuse,
+            rules: crate::RulePolicy::Enforce,
         }
     }
 
@@ -797,12 +845,14 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
 
     /// Fetch and parse the writer schema for `key`, resolving any referenced
     /// schemas it depends on.
-    async fn get_avro_schema(&self, key: SchemaKey) -> Result<Arc<ResolvedAvroSchema>> {
+    async fn writer(&self, key: SchemaKey) -> Result<Arc<Writer>> {
         self.schema_cache
             .get_or_fetch(key, || async move {
                 let registry_schema = self.registry.get_schema_by_key(key).await?;
-                self.rules
-                    .check(&registry_schema, None, crate::contract::Direction::Read)?;
+                let rules = self
+                    .rules
+                    .prepare(&registry_schema, None, Direction::Read, Records::Values)
+                    .await?;
                 if registry_schema.schema_type != SchemaType::Avro {
                     return Err(SchemaRegError::wire_format(format!(
                         "schema {key} is registered as {}, not Avro; this record \
@@ -820,12 +870,13 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
                     &mut deps,
                 )
                 .await?;
-                ResolvedAvroSchema::parse(
+                let schema = ResolvedAvroSchema::parse(
                     &registry_schema.schema,
                     &deps,
                     SchemaRole::WriterRegistry,
-                )
-                .map(Arc::new)
+                )?;
+                rules.check_avro_schema(schema.all())?;
+                Ok(Arc::new(Writer { schema, rules }))
             })
             .await
     }
@@ -839,7 +890,7 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
     /// fetched, or a parse error if it is not valid Avro.
     #[tracing::instrument(name = "schemreg.prepare", level = "debug", skip_all, fields(schemreg.codec = "avro"))]
     pub async fn prepare(&self, key: impl Into<SchemaKey>) -> Result<()> {
-        self.get_avro_schema(key.into()).await.map(drop)
+        self.writer(key.into()).await.map(drop)
     }
 
     /// Decode an Avro record into `T`.
@@ -885,8 +936,8 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
     /// As [`decode`](Self::decode), minus the mapping to `T`.
     pub async fn decode_value(&self, record: impl Into<WireRecord>) -> Result<Value> {
         let unframed = unframe(&record.into(), false)?;
-        let writer_schema = self.get_avro_schema(unframed.key).await?;
-        writer_schema.deserialize(&unframed.payload, self.reader_schema.as_deref())
+        let writer = self.writer(unframed.key).await?;
+        writer.read(&unframed.payload, self.reader_schema.as_deref())
     }
 
     /// [`decode_value`](Self::decode_value), synchronously, from the schema
@@ -897,11 +948,11 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoder<C> {
     /// As [`try_decode`](Self::try_decode).
     pub fn try_decode_value(&self, record: impl Into<WireRecord>) -> Result<Value> {
         let unframed = unframe(&record.into(), false)?;
-        let writer_schema = self
+        let writer = self
             .schema_cache
             .get(&unframed.key)
             .ok_or_else(|| SchemaRegError::schema_not_cached(unframed.key))?;
-        writer_schema.deserialize(&unframed.payload, self.reader_schema.as_deref())
+        writer.read(&unframed.payload, self.reader_schema.as_deref())
     }
 }
 
@@ -939,6 +990,7 @@ fn from_avro_value<T: DeserializeOwned>(value: &Value) -> Result<T> {
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct AvroSchemaDecoderBuilder<C> {
     registry: Option<C>,
     reader_schema: Option<ReaderSchemaInput>,
@@ -989,13 +1041,12 @@ impl<C: SchemaRegistryClient> AvroSchemaDecoderBuilder<C> {
             reader_schema: None,
             reader_dependencies: ReaderDependencies::default(),
             cache_capacity: DEFAULT_CACHE_CAPACITY,
-            rules: crate::RulePolicy::Refuse,
+            rules: crate::RulePolicy::Enforce,
         }
     }
 
     /// What to do with a writer schema whose data-contract rules apply on
-    /// read (default: [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)).
-    #[must_use]
+    /// read (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)).
     pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
         self.rules = policy;
         self

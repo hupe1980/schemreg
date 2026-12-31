@@ -9,8 +9,8 @@ edition      = "2024"
 publish      = false
 
 [dependencies]
-schemreg = { path = "../..", features = ["avro"] }
-krafka   = { version = "0.35", default-features = false, features = ["rustls-aws-lc-rs"] }
+schemreg = { path = "../..", features = ["avro", "testing"] }
+krafka   = { version = "0.44", default-features = false, features = ["aws-lc-rs"] }
 bytes    = "1"
 serde    = { version = "1", features = ["derive"] }
 tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }

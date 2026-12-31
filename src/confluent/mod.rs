@@ -17,8 +17,8 @@ use base64::Engine as _;
 use crate::contract::{ContractMetadata, MAX_RULE_PARAM_BYTES, MAX_RULES, Rule, RuleSet};
 use crate::error::{Result, SchemaRegError};
 use crate::http::{
-    HttpClient, HttpClientConfig, TlsSettings, is_loopback_host, normalize_url, percent_encode,
-    reject_embedded_credentials, validate_subject,
+    HttpClient, HttpClientConfig, TlsSettings, check_endpoints, percent_encode, split_urls,
+    validate_subject,
 };
 use crate::retry::RetryPolicy;
 use crate::traits::SchemaRegistryClient;
@@ -93,6 +93,23 @@ struct RuleSetJson {
         skip_serializing_if = "Vec::is_empty"
     )]
     migration_rules: Vec<RuleJson>,
+    #[serde(
+        rename = "encodingRules",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    encoding_rules: Vec<RuleJson>,
+    #[serde(rename = "enableAt", default, skip_serializing_if = "Option::is_none")]
+    enable_at: Option<String>,
+}
+
+impl RuleSetJson {
+    fn rules(&self) -> impl Iterator<Item = &RuleJson> {
+        self.domain_rules
+            .iter()
+            .chain(&self.migration_rules)
+            .chain(&self.encoding_rules)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,15 +203,13 @@ impl From<&Rule> for RuleJson {
 
 fn parse_rule_set(json: Option<RuleSetJson>) -> Result<Option<Arc<RuleSet>>> {
     let Some(json) = json else { return Ok(None) };
-    if json.domain_rules.len() + json.migration_rules.len() > MAX_RULES {
+    if json.rules().count() > MAX_RULES {
         return Err(SchemaRegError::wire_format(format!(
             "the registry sent a rule set of more than {MAX_RULES} rules"
         )));
     }
     let oversized = json
-        .domain_rules
-        .iter()
-        .chain(&json.migration_rules)
+        .rules()
         .flat_map(|r| r.params.values())
         .any(|v| v.len() > MAX_RULE_PARAM_BYTES);
     if oversized {
@@ -204,13 +219,17 @@ fn parse_rule_set(json: Option<RuleSetJson>) -> Result<Option<Arc<RuleSet>>> {
     }
     let mut set = RuleSet::domain(json.domain_rules.into_iter().map(Rule::from));
     set.migration_rules = json.migration_rules.into_iter().map(Rule::from).collect();
-    Ok((!set.domain_rules.is_empty() || !set.migration_rules.is_empty()).then(|| Arc::new(set)))
+    set.encoding_rules = json.encoding_rules.into_iter().map(Rule::from).collect();
+    set.enable_at = json.enable_at;
+    Ok((!set.is_empty()).then(|| Arc::new(set)))
 }
 
 fn rule_set_json(set: &RuleSet) -> RuleSetJson {
     RuleSetJson {
         domain_rules: set.domain_rules.iter().map(RuleJson::from).collect(),
         migration_rules: set.migration_rules.iter().map(RuleJson::from).collect(),
+        encoding_rules: set.encoding_rules.iter().map(RuleJson::from).collect(),
+        enable_at: set.enable_at.clone(),
     }
 }
 
@@ -338,22 +357,7 @@ pub struct ConfluentSchemaRegistry {
 impl ConfluentSchemaRegistry {
     /// Create a client with the given registry URL and no authentication.
     pub fn new(url: impl Into<String>) -> Result<Self> {
-        let url = normalize_url(url.into())?;
-        reject_embedded_credentials(&url)?;
-        if url.starts_with("http://") {
-            tracing::warn!(
-                url = %url,
-                "schema registry URL uses plain HTTP — credentials and schema data will be \
-                 transmitted in cleartext; use HTTPS in production"
-            );
-        }
-        let client = HttpClient::with_timeout(Some(DEFAULT_REQUEST_TIMEOUT))?;
-        Ok(Self {
-            client,
-            base_url: url,
-            auth: RegistryAuth::None,
-            normalize: false,
-        })
+        Self::builder().url(url).build()
     }
 
     /// Create a builder for advanced configuration.
@@ -996,8 +1000,9 @@ impl SchemaRegistryClient for ConfluentSchemaRegistry {
 // ── Builder ──────────────────────────────────────────────────────────────
 
 /// Builder for [`ConfluentSchemaRegistry`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct ConfluentSchemaRegistryBuilder {
-    url: Option<String>,
+    urls: Vec<String>,
     auth: RegistryAuth,
     request_timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
@@ -1016,7 +1021,7 @@ pub struct ConfluentSchemaRegistryBuilder {
 impl Default for ConfluentSchemaRegistryBuilder {
     fn default() -> Self {
         Self {
-            url: None,
+            urls: Vec::new(),
             auth: RegistryAuth::None,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             connect_timeout: None,
@@ -1030,16 +1035,32 @@ impl Default for ConfluentSchemaRegistryBuilder {
 }
 
 impl ConfluentSchemaRegistryBuilder {
-    /// Set the schema registry URL (required).
+    /// Set the registry URL (required, unless [`urls`](Self::urls) is used).
     pub fn url(mut self, url: impl Into<String>) -> Self {
-        self.url = Some(url.into());
+        self.urls = vec![url.into()];
+        self
+    }
+
+    /// Set several URLs of **one** registry cluster.
+    ///
+    /// A request goes to the endpoint that answered last. If that one is
+    /// unreachable or answers 5xx, the others are tried at once, before any
+    /// retry delay. A 429 is not a reason to switch. Every endpoint receives
+    /// the credentials, so all of them must meet the HTTPS requirement. The
+    /// connect timeout defaults to 5 seconds when there is more than one.
+    ///
+    /// Never list independent registries: the same ID names different schemas
+    /// in each.
+    pub fn urls<U: Into<String>>(mut self, urls: impl IntoIterator<Item = U>) -> Self {
+        self.urls = urls.into_iter().map(Into::into).collect();
         self
     }
 
     /// Build a [`ConfluentSchemaRegistryBuilder`] from environment variables.
     ///
     /// Reads the following variables:
-    /// - `SCHEMA_REGISTRY_URL` (required)
+    /// - `SCHEMA_REGISTRY_URL` (required; a comma-separated list for a cluster, see
+    ///   [`urls`](Self::urls))
     /// - `SCHEMA_REGISTRY_USERNAME` + `SCHEMA_REGISTRY_PASSWORD` → basic auth
     /// - `SCHEMA_REGISTRY_BEARER_TOKEN` → bearer token auth
     ///
@@ -1050,7 +1071,7 @@ impl ConfluentSchemaRegistryBuilder {
             SchemaRegError::config("SCHEMA_REGISTRY_URL environment variable is required")
         })?;
 
-        let mut builder = Self::default().url(url);
+        let mut builder = Self::default().urls(split_urls(&url));
 
         if let Ok(token) = std::env::var("SCHEMA_REGISTRY_BEARER_TOKEN") {
             builder = builder.bearer_token(token);
@@ -1214,38 +1235,16 @@ impl ConfluentSchemaRegistryBuilder {
         self,
         provider: Option<Box<crate::TokenProvider>>,
     ) -> Result<ConfluentSchemaRegistry> {
-        let url = normalize_url(
-            self.url
-                .ok_or_else(|| SchemaRegError::config("schema registry URL is required"))?,
-        )?;
-        reject_embedded_credentials(&url)?;
-
-        // Cleartext credentials may not cross a network. Loopback is exempt:
-        // `http://localhost:8081` is the standard local-development and
-        // docker-compose setup, and the traffic never leaves the machine.
-        if matches!(
-            self.auth,
-            RegistryAuth::Basic { .. } | RegistryAuth::Bearer { .. }
-        ) && url.starts_with("http://")
-        {
-            if !is_loopback_host(&url) {
-                return Err(SchemaRegError::config(
-                    "schema registry auth requires HTTPS — credentials would be sent in \
-                     cleartext over HTTP. (Plain HTTP with credentials is permitted only \
-                     for loopback hosts such as http://localhost:8081.)",
-                ));
-            }
-            tracing::warn!(
-                url = %url,
-                "sending credentials over cleartext HTTP to a loopback address — \
-                 acceptable for local development, never for a deployed registry"
-            );
-        }
-
+        let has_credentials = !matches!(self.auth, RegistryAuth::None);
+        let endpoints = check_endpoints(self.urls, has_credentials)?;
         if let Some(provider) = &provider {
-            provider.validate(&url, !matches!(self.auth, RegistryAuth::None))?;
+            for url in &endpoints {
+                provider.validate(url, has_credentials)?;
+            }
         }
+        let base_url = endpoints[0].clone();
         let client = HttpClient::with_config(HttpClientConfig {
+            endpoints,
             provider,
             timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
@@ -1257,7 +1256,7 @@ impl ConfluentSchemaRegistryBuilder {
 
         Ok(ConfluentSchemaRegistry {
             client,
-            base_url: url,
+            base_url,
             auth: self.auth,
             normalize: self.normalize,
         })
@@ -1272,7 +1271,7 @@ impl fmt::Debug for ConfluentSchemaRegistryBuilder {
             RegistryAuth::Bearer { .. } => "bearer(***)",
         };
         f.debug_struct("ConfluentSchemaRegistryBuilder")
-            .field("url", &self.url)
+            .field("urls", &self.urls)
             .field("auth", &auth_desc)
             .field("request_timeout", &self.request_timeout)
             .field("connect_timeout", &self.connect_timeout)

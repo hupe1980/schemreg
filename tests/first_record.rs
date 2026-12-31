@@ -1,7 +1,7 @@
 //! Offline onboarding must stay read-only, including on the failure path.
 #![cfg(feature = "avro")]
 
-#[path = "../examples/support/mod.rs"]
+#[path = "support/mod.rs"]
 mod support;
 
 use bytes::Bytes;

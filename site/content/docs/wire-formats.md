@@ -35,8 +35,6 @@ assert_eq!(key.as_id(), Some(SchemaId::new(42)));
 `decode_wire_format_bytes` returns a `Bytes` payload that shares the input
 allocation — no copy, at any payload size.
 
----
-
 ## Confluent v1 — schema GUID
 
 ```text
@@ -45,11 +43,10 @@ allocation — no copy, at any payload size.
 └──────────┴────────────────────────┴──────────────────┘
 ```
 
-Added in Confluent Platform 8. A schema **ID** is assigned by one registry, so
-the same schema has different IDs in different clusters — which is why
-replicating a topic across regions means rewriting every record's prefix. A
-schema **GUID** is a fingerprint of the schema itself (definition, references,
-metadata, rule set), so it identifies the same schema everywhere.
+Requires Confluent Platform 8. A schema **ID** is assigned by one registry, so the
+same schema has different IDs in different clusters. A schema **GUID** is a
+fingerprint of the definition, references, metadata and rule set, so it is the
+same everywhere.
 
 ```rust
 use schemreg::{SchemaGuid, decode_wire_format, encode_wire_format};
@@ -64,16 +61,13 @@ assert_eq!(key.as_id(), None);   // a GUID frame names no numeric ID
 # Ok::<(), schemreg::SchemaRegError>(())
 ```
 
-The 16 bytes are the GUID in big-endian order — byte-for-byte what Java's
-`putLong(msb); putLong(lsb)` writes, and what the canonical `8-4-4-4-12` text
-form reads left to right. Pinned against bytes from Confluent's own
-`SchemaId.guid_to_bytes()`.
+The 16 bytes are the GUID in big-endian order, as its `8-4-4-4-12` text form reads
+from left to right.
 
-**Who writes it in the payload:** no Confluent serializer does by default —
-their default writes the v0 prefix, and their header serializer puts the v1
-identifier in a *header* (below). Every current Confluent deserializer reads a
-v1 prefix, but a consumer older than Confluent Platform 8 (or `confluent-kafka`
-2.10.1) does not. Prefer header placement when you want GUIDs on the wire.
+No Confluent serializer writes a GUID prefix by default; their header serializer
+puts the GUID in a *header* (below). Consumers older than Confluent Platform 8 or
+`confluent-kafka` 2.10.1 do not read a GUID prefix. Prefer header placement for
+GUIDs.
 
 ### Which wire format version should I emit?
 
@@ -88,8 +82,6 @@ let schema = registry.get_schema_by_key(key).await?;   // dispatches on the vari
 
 `Schema::key()` gives you the identifier to frame with, preferring the GUID when
 the registry reported one.
-
----
 
 ## Confluent — schema ID in a Kafka header
 
@@ -149,10 +141,9 @@ assert_eq!(record.placement(), SchemaIdPlacement::Header);
 
 ### From a codec, not by hand
 
-The functions above are the low-level seam. Configure an encoder with
-`.placement(SchemaIdPlacement::Header)` and pass the record's headers to
-`encode`; the encoder writes the header and returns the unframed payload, so
-the two cannot drift apart:
+Configure an encoder with `.placement(SchemaIdPlacement::Header)` and pass the
+record's headers to `encode`. It writes the header and returns the unframed
+payload:
 
 ```rust,ignore
 let payload = encoder.encode(&value, "orders", EncodeTarget::Value, &mut headers).await?;
@@ -164,14 +155,11 @@ Which identifier lands in the header follows the encoder's
 GUID, so `Framing::SchemaGuid` is the interoperable choice; an ID is accepted so
 that header placement also works against a registry that has no GUIDs.
 
-Send **both** the headers and the payload. With no prefix in the payload, a
-consumer that never sees the header has nothing to look the schema up by.
+Send **both** the headers and the payload.
 
 A prefix-placement encoder removes that side's schema-ID header from the
 headers it is given. A forwarded header from an upstream record would
 otherwise win over the new prefix on the consumer.
-
----
 
 ## Confluent — Protobuf
 
@@ -193,8 +181,7 @@ alike, and to the header form.
    `org.apache.kafka.common.utils.ByteUtils.writeVarint`, which the Confluent
    Java serde uses for both.
 2. **The path `[0]` is written as a single `0x00` byte.** It is the first
-   top-level message — the overwhelmingly common case — and the serde special-cases
-   it. A decoded count of `0` maps back to `[0]`, never to an empty path.
+   top-level message. A decoded count of `0` maps back to `[0]`, never to an empty path.
 
 | Path | Bytes | Derivation |
 |---|---|---|
@@ -204,25 +191,15 @@ alike, and to the header form.
 | `[1, 0]` | `04 02 00` | ZigZag(2)=4 count, then ZigZag(1), ZigZag(0) |
 | `[1, 1, 0]` | `06 02 02 00` | ZigZag(3)=6 count, then the three segments |
 
-These are not derived from a reading of the docs — they are the literal bytes
-[`confluent-kafka-python` produces](https://github.com/hupe1980/schemreg/blob/main/conformance/README.md), captured as
-fixtures and asserted in CI — in the prefix and, for header mode, in the
-header value after the GUID.
+CI compares these with the bytes
+[`confluent-kafka-python` produces](https://github.com/hupe1980/schemreg/blob/main/conformance/README.md),
+in the prefix and in the header.
 
-### Why message indexes are `u32`
+### Which index values are rejected?
 
-A message index is a position in a descriptor's `message_type` or `nested_type`
-list, so it is never negative. Typing it `u32` means the encoder cannot produce
-a frame the decoder rejects.
-
-ZigZag is still the encoding — Kafka's `writeVarint` requires it — and for a
-non-negative `n` that is exactly `2n`, so the bytes are unchanged. What changes
-is the decoder: an **odd** varint decodes to a negative number and is rejected.
-That is precisely what a non-conforming serializer writing a *plain* unsigned
-count emits, and it is a deliberate divergence from Confluent's Java decoder,
-which reads the value without checking and fails later, when resolving the
-message type. Failing at the framing boundary means the error can say what is
-actually wrong.
+An **odd** varint decodes to a negative index and is an error. That is what a
+serializer writes when it skips the ZigZag step. Confluent's Java decoder accepts
+the value and fails later, when it resolves the message type.
 
 ### Getting the path right
 
@@ -255,7 +232,9 @@ let decoder = ProtobufSchemaDecoder::builder()
     .build()?;
 ```
 
----
+If the type is not known at build time,
+[decode dynamically](@/docs/codecs.md#how-do-i-decode-without-generated-types):
+the registered schema and the index path identify it.
 
 ## AWS Glue
 
@@ -274,8 +253,6 @@ let decoder = ProtobufSchemaDecoder::builder()
 The Glue codec is available without the `glue` feature. Only the AWS SDK client
 and ZLIB compression need it — a `NONE`-compressed frame decodes with no AWS
 dependency at all.
-
----
 
 ## Auto-detection
 

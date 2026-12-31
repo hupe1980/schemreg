@@ -1,4 +1,4 @@
-//! One pre-registered schema for offline examples and benchmarks.
+//! One pre-registered schema behind plain counters, for benchmarks and fuzzing.
 use schemreg::{
     Result, Schema, SchemaId, SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaType,
     SchemaVersion,

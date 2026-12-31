@@ -17,7 +17,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.12", features = ["json"] }
+//! schemreg = { version = "0.13", features = ["json"] }
 //! ```
 //!
 //! # Layered model
@@ -76,10 +76,12 @@ use serde_json::Value;
 
 use crate::cache::DEFAULT_CACHE_CAPACITY;
 use crate::cache_inner::InMemoryCache;
+use crate::contract::{Direction, Records};
 use crate::error::{Result, SchemaRegError};
 use crate::resolver::{
     ContractPolicy, Framing, SchemaResolution, resolve_subject_schema, subject_resolution_cancelled,
 };
+use crate::rules::CompiledRules;
 use crate::subject::SubjectNameStrategy;
 use crate::traits::SchemaRegistryClient;
 use crate::types::{EncodeTarget, SchemaId, SchemaKey, SchemaReference, SchemaType};
@@ -300,6 +302,7 @@ struct EncoderEntry {
     key: SchemaKey,
     /// Only needed if latest differs from the local contract.
     writer: Option<Validator>,
+    rules: CompiledRules,
 }
 
 /// Serialises [`serde_json::Value`] (or any `serde::Serialize` type) to
@@ -403,7 +406,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     async fn resolve_subject(&self, subject: &str) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get_or_fetch(subject.to_string(), || async {
-                let (key, latest) = resolve_subject_schema(
+                let resolved = resolve_subject_schema(
                     &self.registry,
                     self.resolution,
                     self.framing,
@@ -414,7 +417,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
                     &self.contract,
                 )
                 .await?;
-                let writer = match latest {
+                let writer = match resolved.latest {
                     Some(schema)
                         if self.validate_on_encode
                             && (schema.schema.as_ref() != self.schema_str
@@ -426,7 +429,11 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
                     }
                     _ => None,
                 };
-                Ok(Arc::new(EncoderEntry { key, writer }))
+                Ok(Arc::new(EncoderEntry {
+                    key: resolved.key,
+                    writer,
+                    rules: resolved.rules,
+                }))
             })
             .await
     }
@@ -452,6 +459,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
                 validate(writer, value)?;
             }
         }
+        entry.rules.check_json(value)?;
         serde_json::to_vec(value)
             .map_err(|e| SchemaRegError::wire_format(format!("JSON serialization failed: {e}")))
     }
@@ -459,7 +467,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoder<C> {
     /// Validate (when enabled) and serialise any `Serialize` value; skips the
     /// intermediate [`Value`] when there is nothing to validate.
     fn serialise<T: Serialize + ?Sized>(&self, entry: &EncoderEntry, value: &T) -> Result<Vec<u8>> {
-        if self.validate_on_encode {
+        if self.validate_on_encode || !entry.rules.is_empty() {
             return self.serialise_value(entry, &to_json_value(value)?);
         }
         serde_json::to_vec(value)
@@ -546,6 +554,7 @@ fn to_json_value<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
 // ── JsonSchemaEncoderBuilder ──────────────────────────────────────────────
 
 /// Builder for [`JsonSchemaEncoder`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct JsonSchemaEncoderBuilder<C> {
     registry: Option<C>,
     schema: Option<String>,
@@ -574,7 +583,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
             resolution: SchemaResolution::default(),
             framing: Framing::default(),
             placement: SchemaIdPlacement::Prefix,
-            contract: ContractPolicy::default(),
+            contract: ContractPolicy::for_records(Records::Values),
             cache_capacity: DEFAULT_CACHE_CAPACITY,
         }
     }
@@ -599,16 +608,14 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
     /// Confluent Platform 8 introduced. Confluent's own header serializer
     /// always writes a GUID, so pair it with [`Framing::SchemaGuid`] for
     /// interoperability.
-    #[must_use]
     pub fn placement(mut self, placement: SchemaIdPlacement) -> Self {
         self.placement = placement;
         self
     }
 
     /// What to do with a schema whose data-contract rules apply on write
-    /// (default: [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)). See
+    /// (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)). See
     /// [`contract`](crate::contract).
-    #[must_use]
     pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
         self.contract.rules = policy;
         self
@@ -616,11 +623,22 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
 
     /// A metadata property selecting the version under
     /// [`SchemaResolution::UseLatestWithMetadata`]; repeat for several.
-    #[must_use]
     pub fn latest_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.contract
             .latest_metadata
             .push((key.into(), value.into()));
+        self
+    }
+
+    /// How long [`SchemaResolution::UseLatestVersion`] and
+    /// [`UseLatestWithMetadata`](SchemaResolution::UseLatestWithMetadata) trust
+    /// their last lookup (default:
+    /// [`DEFAULT_LATEST_TTL`](crate::DEFAULT_LATEST_TTL), one minute). The
+    /// first `encode` or `prepare` after that asks the registry again, and
+    /// keeps the current version if it is unavailable. `Duration::MAX` never
+    /// asks again. The other modes ignore this setting.
+    pub fn latest_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.contract.latest_ttl = ttl;
         self
     }
 
@@ -735,6 +753,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
     /// or if the schema string is not valid JSON Schema.
     pub fn build(self) -> Result<JsonSchemaEncoder<C>> {
         self.contract.validate(self.resolution)?;
+        let refresh_age = self.contract.refresh_age(self.resolution);
         let registry = self
             .registry
             .ok_or_else(|| SchemaRegError::config("JsonSchemaEncoder: registry must be set"))?;
@@ -760,7 +779,8 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
                 Some(self.cache_capacity.max(1)),
                 subject_resolution_cancelled,
             )
-            .named("json.encoder.subject"),
+            .named("json.encoder.subject")
+            .refresh_after(refresh_age),
         })
     }
 }
@@ -804,7 +824,7 @@ impl<C: SchemaRegistryClient> JsonSchemaEncoderBuilder<C> {
 pub struct JsonSchemaDecoder<C> {
     registry: C,
     validate_on_decode: bool,
-    schema_cache: InMemoryCache<SchemaKey, Validator>,
+    schema_cache: InMemoryCache<SchemaKey, Writer>,
     rules: crate::RulePolicy,
 }
 
@@ -814,6 +834,27 @@ impl<C> std::fmt::Debug for JsonSchemaDecoder<C> {
             .field("validate_on_decode", &self.validate_on_decode)
             .field("cached_validators", &self.schema_cache.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// A writer schema that passed the rule policy, compiled if records are
+/// validated against it.
+struct Writer {
+    validator: Option<Validator>,
+    rules: CompiledRules,
+}
+
+impl Writer {
+    fn read<T: DeserializeOwned>(&self, payload: &[u8]) -> Result<T> {
+        if self.validator.is_none() && self.rules.is_empty() {
+            return parse_json(payload);
+        }
+        let value: Value = parse_json(payload)?;
+        if let Some(validator) = &self.validator {
+            validate(validator, &value)?;
+        }
+        self.rules.check_json(&value)?;
+        from_json_value(value)
     }
 }
 
@@ -837,7 +878,7 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
             registry: None,
             validate: false,
             cache_capacity: DEFAULT_CACHE_CAPACITY,
-            rules: crate::RulePolicy::Refuse,
+            rules: crate::RulePolicy::Enforce,
         }
     }
 
@@ -850,7 +891,7 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
                 json_validator_lookup_cancelled,
             )
             .named("json.decoder.validator"),
-            rules: crate::RulePolicy::Refuse,
+            rules: crate::RulePolicy::Enforce,
         }
     }
 
@@ -871,12 +912,19 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
         self.schema_cache.clear();
     }
 
-    async fn get_validator(&self, key: SchemaKey) -> Result<Arc<Validator>> {
+    /// Whether a record's writer schema matters to this decoder at all.
+    fn needs_schema(&self) -> bool {
+        self.validate_on_decode || self.rules == crate::RulePolicy::Enforce
+    }
+
+    async fn writer(&self, key: SchemaKey) -> Result<Arc<Writer>> {
         self.schema_cache
             .get_or_fetch(key, || async move {
                 let registry_schema = self.registry.get_schema_by_key(key).await?;
-                self.rules
-                    .check(&registry_schema, None, crate::contract::Direction::Read)?;
+                let rules = self
+                    .rules
+                    .prepare(&registry_schema, None, Direction::Read, Records::Values)
+                    .await?;
                 if registry_schema.schema_type != SchemaType::Json {
                     return Err(SchemaRegError::wire_format(format!(
                         "schema {key} is registered as {}, not JSON Schema; this record \
@@ -884,9 +932,12 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
                         registry_schema.schema_type
                     )));
                 }
-                writer_validator(&self.registry, &registry_schema)
-                    .await
-                    .map(Arc::new)
+                let validator = if self.validate_on_decode {
+                    Some(writer_validator(&self.registry, &registry_schema).await?)
+                } else {
+                    None
+                };
+                Ok(Arc::new(Writer { validator, rules }))
             })
             .await
     }
@@ -894,8 +945,8 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
     /// Fetch, resolve and compile the writer schema for `key` now, so that
     /// [`try_decode`](Self::try_decode) can validate records naming it.
     ///
-    /// A no-op on a decoder built without validation, which never needs a
-    /// schema.
+    /// A no-op on a decoder that never needs a schema: no validation, and
+    /// [`RulePolicy::Ignore`](crate::RulePolicy::Ignore).
     ///
     /// # Errors
     ///
@@ -903,8 +954,8 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
     /// fetched, or a compile error if it is not a valid JSON Schema.
     #[tracing::instrument(name = "schemreg.prepare", level = "debug", skip_all, fields(schemreg.codec = "json"))]
     pub async fn prepare(&self, key: impl Into<SchemaKey>) -> Result<()> {
-        if self.validate_on_decode {
-            self.get_validator(key.into()).await?;
+        if self.needs_schema() {
+            self.writer(key.into()).await?;
         }
         Ok(())
     }
@@ -914,30 +965,30 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
     ///
     /// Pass the record's bytes for prefix framing, or a [`WireRecord`] built
     /// with [`WireRecord::from_headers`] to honour a schema-id header first.
-    /// Without validation the payload is deserialized straight into `T` and
-    /// the registry is never called.
+    /// The first record naming a schema fetches it, to refuse rules this crate
+    /// cannot run and to compile the validator if validation is on. Without
+    /// validation the payload is deserialized straight into `T`; with
+    /// [`RulePolicy::Ignore`](crate::RulePolicy::Ignore) as well, the registry
+    /// is never called.
     ///
     /// # Errors
     ///
     /// - Invalid framing (no prefix and no header, or truncated).
-    /// - Registry lookup failure, with validation on.
+    /// - Registry lookup failure, or rules the policy refuses.
     /// - JSON parse failure, or a value that does not fit `T`.
     /// - Validation failure, with validation on.
     pub async fn decode<T: DeserializeOwned>(&self, record: impl Into<WireRecord>) -> Result<T> {
         let unframed = unframe(&record.into(), false)?;
-        if !self.validate_on_decode {
+        if !self.needs_schema() {
             return parse_json(&unframed.payload);
         }
-        let value: Value = parse_json(&unframed.payload)?;
-        validate(&*self.get_validator(unframed.key).await?, &value)?;
-        from_json_value(value)
+        self.writer(unframed.key).await?.read(&unframed.payload)
     }
 
-    /// [`decode`](Self::decode), synchronously, from the validator cache only.
+    /// [`decode`](Self::decode), synchronously, from the schema cache only.
     ///
-    /// Never calls the registry and never blocks. Without validation it never
-    /// needs the cache; with it, a record naming a schema this decoder has not
-    /// seen fails with [`SchemaRegError::NotCached`] — fall back to
+    /// Never calls the registry and never blocks. A record naming a schema
+    /// this decoder has not seen fails with [`SchemaRegError::NotCached`] — fall back to
     /// [`decode`](Self::decode), or [`prepare`](Self::prepare) the schemas you
     /// expect.
     ///
@@ -947,16 +998,13 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
     /// [`decode`](Self::decode).
     pub fn try_decode<T: DeserializeOwned>(&self, record: impl Into<WireRecord>) -> Result<T> {
         let unframed = unframe(&record.into(), false)?;
-        if !self.validate_on_decode {
+        if !self.needs_schema() {
             return parse_json(&unframed.payload);
         }
-        let validator = self
-            .schema_cache
+        self.schema_cache
             .get(&unframed.key)
-            .ok_or_else(|| SchemaRegError::schema_not_cached(unframed.key))?;
-        let value: Value = parse_json(&unframed.payload)?;
-        validate(&validator, &value)?;
-        from_json_value(value)
+            .ok_or_else(|| SchemaRegError::schema_not_cached(unframed.key))?
+            .read(&unframed.payload)
     }
 }
 
@@ -964,6 +1012,7 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoder<C> {
 
 /// Builder for [`JsonSchemaDecoder`]; only [`registry`](Self::registry) is
 /// required, and `JsonSchemaDecoder::new(registry)` takes every default.
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct JsonSchemaDecoderBuilder<C> {
     registry: Option<C>,
     validate: bool,
@@ -973,7 +1022,6 @@ pub struct JsonSchemaDecoderBuilder<C> {
 
 impl<C: SchemaRegistryClient> JsonSchemaDecoderBuilder<C> {
     /// Set the registry client (required).
-    #[must_use]
     pub fn registry(mut self, registry: C) -> Self {
         self.registry = Some(registry);
         self
@@ -982,25 +1030,23 @@ impl<C: SchemaRegistryClient> JsonSchemaDecoderBuilder<C> {
     /// Validate every decoded value against its writer schema (default: off).
     ///
     /// The schema is fetched and compiled once per identifier.
-    #[must_use]
     pub fn validate(mut self, validate: bool) -> Self {
         self.validate = validate;
         self
     }
 
     /// What to do with a writer schema whose data-contract rules apply on
-    /// read; checked when validation fetches it (default:
-    /// [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)).
-    #[must_use]
+    /// read (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)).
+    ///
+    /// With [`Ignore`](crate::RulePolicy::Ignore) and validation off, the
+    /// decoder needs no schema and never calls the registry.
     pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
         self.rules = policy;
         self
     }
 
     /// Bound the compiled-validator cache (default:
-    /// [`DEFAULT_CACHE_CAPACITY`]). Values below 1 are clamped to 1. Only
-    /// meaningful with validation on.
-    #[must_use]
+    /// [`DEFAULT_CACHE_CAPACITY`]). Values below 1 are clamped to 1.
     pub fn cache_capacity(mut self, capacity: usize) -> Self {
         self.cache_capacity = capacity;
         self

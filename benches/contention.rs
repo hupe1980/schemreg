@@ -1,7 +1,7 @@
 //! Per-operation latency, separate from Criterion's batched estimates.
 #[path = "support/latency.rs"]
 mod latency;
-#[path = "../examples/support/mod.rs"]
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use schemreg::{EncodeTarget, JsonSchemaEncoder, SchemaResolution, SchemaType};

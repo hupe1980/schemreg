@@ -3,6 +3,7 @@
 #[cfg(feature = "apicurio")]
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -19,6 +20,9 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hard cap on request body size to prevent accidental oversized schema registrations (4 MiB).
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Connect timeout when several endpoints are configured and none was set.
+const FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum number of HTTP redirects followed for a single request.
 const MAX_REDIRECTS: usize = 3;
@@ -134,6 +138,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// options are needed so call sites only need to set the fields they care about.
 #[derive(Default)]
 pub(crate) struct HttpClientConfig {
+    /// Base URLs of one registry cluster, from [`check_endpoints`]. Callers
+    /// build request URLs on the first; the client swaps in the others.
+    pub endpoints: Vec<String>,
     pub provider: Option<Box<crate::TokenProvider>>,
     /// Request timeout (applies to the entire request including redirect follows).
     pub timeout: Option<Duration>,
@@ -251,6 +258,9 @@ impl TlsSettings {
 /// Backed by [`reqwest::Client`], which provides connection pooling, automatic
 /// redirect following, TLS via rustls, and configurable request timeouts.
 pub(crate) struct HttpClient {
+    endpoints: Vec<String>,
+    /// Index of the endpoint that answered last; requests start there.
+    active: AtomicUsize,
     provider: Option<Box<crate::TokenProvider>>,
     client: Client,
     retry_policy: RetryPolicy,
@@ -259,14 +269,6 @@ pub(crate) struct HttpClient {
 }
 
 impl HttpClient {
-    /// Build a client with default TLS (platform trust) and the given timeout.
-    pub fn with_timeout(timeout: Option<Duration>) -> Result<Self> {
-        Self::with_config(HttpClientConfig {
-            timeout,
-            ..HttpClientConfig::default()
-        })
-    }
-
     /// Build a client with full transport configuration.
     ///
     pub fn with_config(config: HttpClientConfig) -> Result<Self> {
@@ -285,7 +287,12 @@ impl HttpClient {
         if let Some(t) = config.timeout {
             builder = builder.timeout(t);
         }
-        if let Some(ct) = config.connect_timeout {
+        // An unreachable host would otherwise use up the whole request timeout
+        // before the next endpoint gets its turn.
+        let connect_timeout = config
+            .connect_timeout
+            .or_else(|| (config.endpoints.len() > 1).then_some(FAILOVER_CONNECT_TIMEOUT));
+        if let Some(ct) = connect_timeout {
             builder = builder.connect_timeout(ct);
         }
         builder = config.tls.apply(builder)?;
@@ -300,6 +307,8 @@ impl HttpClient {
             .filter(|n| *n > 0)
             .map(|n| Arc::new(Semaphore::new(n)));
         Ok(Self {
+            endpoints: config.endpoints,
+            active: AtomicUsize::new(0),
             client,
             provider: config.provider,
             retry_policy: config.retry_policy,
@@ -378,7 +387,7 @@ impl HttpClient {
         loop {
             tracing::Span::current().record("schemreg.attempt", attempt + 1);
             match self
-                .request_once(method, url, extra_headers, body, auth_header)
+                .request_any(method, url, extra_headers, body, auth_header)
                 .await
             {
                 Ok(resp) if is_retryable_status(resp.status) && attempt < max_retries => {
@@ -411,6 +420,64 @@ impl HttpClient {
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// One attempt: ask each endpoint in turn, starting with the one that
+    /// answered last, until one is neither unreachable nor failing (5xx).
+    ///
+    /// Everything else is an answer. In particular 429 is not a reason to move
+    /// on: spreading a client that was told to slow down over the rest of the
+    /// cluster is the opposite of what the server asked for.
+    async fn request_any(
+        &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        auth_header: Option<&str>,
+    ) -> Result<HttpResponse> {
+        let count = self.endpoints.len();
+        let suffix = self
+            .endpoints
+            .first()
+            .and_then(|e| url.strip_prefix(e.as_str()));
+        let Some(suffix) = suffix.filter(|_| count > 1) else {
+            return self
+                .request_once(method, url, extra_headers, body, auth_header)
+                .await;
+        };
+        let start = self.active.load(Ordering::Relaxed);
+        let mut tried = 0;
+        loop {
+            let index = (start + tried) % count;
+            let endpoint = &self.endpoints[index];
+            let result = self
+                .request_once(
+                    method,
+                    &format!("{endpoint}{suffix}"),
+                    extra_headers,
+                    body,
+                    auth_header,
+                )
+                .await;
+            let failed = match &result {
+                Ok(resp) => (500..600).contains(&resp.status),
+                Err(e) => matches!(e, SchemaRegError::Network(_)),
+            };
+            tried += 1;
+            if !failed {
+                self.active.store(index, Ordering::Relaxed);
+                return result;
+            }
+            if tried == count {
+                return result;
+            }
+            tracing::warn!(
+                name: "schemreg.failover",
+                endpoint = %endpoint,
+                "registry endpoint unavailable, trying the next one"
+            );
         }
     }
 
@@ -589,6 +656,51 @@ pub(crate) fn normalize_url(url: String) -> crate::error::Result<String> {
         )));
     }
     Ok(format!("{scheme}://{}", rest.trim_end_matches('/')))
+}
+
+/// Validate the base URLs of a registry cluster and return them normalised.
+///
+/// The rules hold for every endpoint, because a failover may send credentials
+/// to any of them: no userinfo in the URL, and no credentials over cleartext
+/// HTTP except to a loopback address.
+pub(crate) fn check_endpoints(
+    urls: Vec<String>,
+    has_credentials: bool,
+) -> crate::error::Result<Vec<String>> {
+    if urls.is_empty() {
+        return Err(SchemaRegError::config("schema registry URL is required"));
+    }
+    urls.into_iter()
+        .map(|url| {
+            let url = normalize_url(url)?;
+            reject_embedded_credentials(&url)?;
+            if url.starts_with("http://") {
+                if has_credentials && !is_loopback_host(&url) {
+                    return Err(SchemaRegError::config(
+                        "schema registry auth requires HTTPS — credentials would be sent in \
+                         cleartext over HTTP. (Plain HTTP with credentials is permitted only \
+                         for loopback hosts such as http://localhost:8081.)",
+                    ));
+                }
+                tracing::warn!(
+                    url = %url,
+                    has_credentials,
+                    "schema registry URL uses plain HTTP; use HTTPS in production"
+                );
+            }
+            Ok(url)
+        })
+        .collect()
+}
+
+/// Split a comma-separated URL list, the form Confluent's `schema.registry.url`
+/// takes, ignoring empty items.
+pub(crate) fn split_urls(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Returns `true` when `url`'s host is a loopback address.

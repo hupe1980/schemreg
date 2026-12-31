@@ -1,13 +1,12 @@
-//! Run with cargo run --locked --features avro --example first_record
-mod support;
+//! Run with cargo run --locked --features avro,testing --example first_record
 
 use bytes::Bytes;
+use schemreg::testing::InMemoryRegistry;
 use schemreg::{
     AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, Result, SchemaIdPlacement,
     SchemaResolution, SchemaType, WireRecord,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, atomic::Ordering};
 
 const SCHEMA: &str = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"long"}]}"#;
 
@@ -18,8 +17,11 @@ struct Order {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Replace this stub with your registry client. Pre-register orders-value.
-    let registry = Arc::new(support::Registry::new(SchemaType::Avro, SCHEMA));
+    // Replace this with your registry client. Pre-register orders-value.
+    let registry = InMemoryRegistry::builder()
+        .schema("orders-value", SCHEMA, SchemaType::Avro)
+        .read_only(true)
+        .build();
     let encoder = AvroSchemaEncoder::builder()
         .registry(registry.clone())
         .schema(SCHEMA)
@@ -47,7 +49,7 @@ async fn main() -> Result<()> {
     let payload = header_encoder.try_encode(&order, "orders", side, &mut headers)?;
     let record = WireRecord::from_headers(side, payload, &headers);
     assert_eq!(decoder.try_decode::<Order>(record.clone())?, order);
-    assert_eq!(registry.reads.load(Ordering::Relaxed), 3);
+    assert_eq!(registry.counters().total_attempts(), 3);
 
     // Recover outside the synchronous hook. A missing registration propagates.
     decoder.clear_cache();
@@ -64,7 +66,7 @@ async fn main() -> Result<()> {
     assert_eq!(miss.missing_subject(), Some("orders-value"));
     encoder.prepare("orders", side).await?;
     encoder.try_encode(&order, "orders", side, ())?;
-    assert_eq!(registry.reads.load(Ordering::Relaxed), 5);
+    assert_eq!(registry.counters().total_attempts(), 5);
     println!(
         "orders-value · schema {key} · prefix and header round trips passed · zero registrations"
     );

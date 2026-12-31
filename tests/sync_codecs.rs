@@ -521,8 +521,12 @@ async fn decoder_json_validating_and_not() {
     let registry = Counting::new(SchemaType::Json, JSON_ORDER);
     let framed = encode_wire_format(SchemaId::new(ID), br#"{"id":"o-1"}"#);
 
-    // Without validation no schema is ever needed: never cold.
-    let plain = JsonSchemaDecoder::new(Arc::clone(&registry));
+    // Without validation and rules no schema is ever needed: never cold.
+    let plain = JsonSchemaDecoder::builder()
+        .registry(Arc::clone(&registry))
+        .rule_policy(schemreg::RulePolicy::Ignore)
+        .build()
+        .unwrap();
     assert_eq!(
         plain
             .try_decode::<serde_json::Value>(framed.clone())
@@ -562,9 +566,9 @@ async fn decoder_json_validating_and_not() {
     );
 }
 
-/// Protobuf decoding needs no registry at all, so it is plain synchronous code.
-#[test]
-fn decoder_protobuf_is_synchronous() {
+/// Like the other decoders: one fetch, then synchronous from the cache.
+#[tokio::test]
+async fn decoder_protobuf_prepares_then_decodes_synchronously() {
     let registry = Counting::new(SchemaType::Protobuf, PROTO);
     let framed = schemreg::encode_protobuf_wire_format(
         SchemaId::new(ID),
@@ -574,11 +578,15 @@ fn decoder_protobuf_is_synchronous() {
             nanos: 0,
         }),
     );
-    let ts: Timestamp = ProtobufSchemaDecoder::new(Arc::clone(&registry))
-        .decode(framed)
+    let decoder = ProtobufSchemaDecoder::new(Arc::clone(&registry));
+    let cold = decoder.try_decode::<Timestamp>(framed.clone()).unwrap_err();
+    decoder
+        .prepare(cold.missing_schema_key().expect("a cold schema"))
+        .await
         .unwrap();
+    let ts: Timestamp = decoder.try_decode(framed).unwrap();
     assert_eq!(ts.seconds, 5);
-    assert_eq!(registry.calls(), 0);
+    assert_eq!(registry.calls(), 1);
 }
 
 // ── A decoder only accepts its own schema type ────────────────────────────

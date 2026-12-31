@@ -7,23 +7,50 @@
 //! a CEL condition that must hold for every record, a field-level encryption
 //! transform, a JSONata migration between major versions.
 //!
-//! `schemreg` does not execute rules. It does the one safe thing a client that
-//! cannot execute them can do: **it refuses to write or read through a schema
-//! whose rules would apply** and says which rules those are, with
-//! [`SchemaRegError::RuleRefused`]. A
+//! # What runs
+//!
+//! With the `cel` feature, the Avro, JSON and Protobuf codecs run **CEL
+//! conditions** (type `CEL`, kind `CONDITION`): a record that breaks one fails
+//! with [`SchemaRegError::RuleViolated`]. Every other rule that would apply —
+//! field transforms, encryption, JSONata, whole-payload encoding rules, or any
+//! rule at all without the feature — makes the codec **refuse the schema**
+//! with [`SchemaRegError::RuleRefused`], naming the rule and the reason. A
 //! producer that skipped an encryption rule would write plaintext where every
 //! other client writes ciphertext; failing closed is the only answer that
 //! cannot leak. [`RulePolicy::Ignore`] opts out, explicitly, per codec.
 //!
+//! [`ConfluentSchemaEncoder`](https://docs.rs/schemreg/latest/schemreg/struct.ConfluentSchemaEncoder.html)
+//! and [`WireFormatDecoder`](crate::WireFormatDecoder) handle bytes they cannot
+//! read, so they refuse conditions too.
+//!
+//! # How a condition runs
+//!
+//! As in Confluent's clients, `message` is the record; `guard;body` runs the body
+//! only for records the guard selects; and `onFailure` decides what a failure does: `ERROR` and `DLQ` fail the call
+//! (sending the record to a dead-letter topic is up to you — the error names
+//! the action), `NONE` lets the record through. A condition that cannot be
+//! evaluated has failed. A null record is not checked.
+//!
+//! Conditions see the record **as it is on the wire**: Avro values carry the
+//! writer schema's types, and a Protobuf field has its presence and default.
+//! Before the first record, the codec refuses a rule that could never run: one
+//! that names an unknown variable or function, has an invalid regular
+//! expression, or reads a decimal, a timestamp or a duration. Times — `now`,
+//! `timestamp()`, `duration()` — are not supported: the CEL library's only
+//! backend for them is unmaintained.
+//!
+//! # What never applies
+//!
 //! Migration rules apply only when a consumer reads across major versions,
-//! which no codec here does, so they never refuse anything. Disabled rules are
-//! skipped, as Confluent's clients skip them.
+//! which no codec here does. Disabled rules, and rule sets whose `enableAt` is
+//! `GATEWAY` or `NONE`, are skipped, as Confluent's clients skip them.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::ptr;
 use std::sync::Arc;
 
 use crate::error::{Result, SchemaRegError};
+use crate::rules::CompiledRules;
 use crate::types::Schema;
 
 /// Upper bound on rules per rule set, against a hostile registry response.
@@ -72,6 +99,10 @@ pub struct RuleSet {
     pub domain_rules: Vec<Rule>,
     /// Rules between major versions; never applied by this crate.
     pub migration_rules: Vec<Rule>,
+    /// Rules on the serialised payload, e.g. encrypting all of it.
+    pub encoding_rules: Vec<Rule>,
+    /// Where the rules run: `ALL` (the default), `CLIENT`, `GATEWAY` or `NONE`.
+    pub enable_at: Option<String>,
 }
 
 impl RuleSet {
@@ -80,15 +111,26 @@ impl RuleSet {
     pub fn domain(rules: impl IntoIterator<Item = Rule>) -> Self {
         Self {
             domain_rules: rules.into_iter().collect(),
-            migration_rules: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// The enabled domain rules that apply in `direction`.
+    /// The domain and encoding rules a client runs in `direction`: enabled, of
+    /// a matching mode, in a rule set not reserved for a gateway.
     pub fn applicable(&self, direction: Direction) -> impl Iterator<Item = &Rule> {
+        // An unknown environment applies, so it fails closed.
+        let here = !matches!(self.enable_at.as_deref(), Some("GATEWAY" | "NONE"));
         self.domain_rules
             .iter()
-            .filter(move |r| !r.disabled && r.mode.applies_to(direction))
+            .chain(&self.encoding_rules)
+            .filter(move |r| here && !r.disabled && r.mode.applies_to(direction))
+    }
+
+    #[cfg(feature = "confluent")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.domain_rules.is_empty()
+            && self.migration_rules.is_empty()
+            && self.encoding_rules.is_empty()
     }
 }
 
@@ -190,7 +232,7 @@ pub enum RuleMode {
 }
 
 impl RuleMode {
-    /// Whether a domain rule in this mode runs in `direction`.
+    /// Whether a domain or encoding rule in this mode runs in `direction`.
     #[must_use]
     pub fn applies_to(&self, direction: Direction) -> bool {
         match self {
@@ -265,86 +307,117 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RulePolicy {
-    /// Fail with [`RuleRefused`](crate::SchemaRegError::RuleRefused).
-    /// **Default.**
+    /// Run the rules this build can run — CEL conditions, with the `cel`
+    /// feature — and fail with
+    /// [`RuleRefused`](crate::SchemaRegError::RuleRefused) if any other rule
+    /// would apply. **Default.**
     #[default]
-    Refuse,
-    /// Proceed without the rules, logging a warning once per schema. Only for
+    Enforce,
+    /// Proceed without any rule, logging a warning once per schema. Only for
     /// rules you know to be enforced elsewhere — a skipped encryption rule
     /// writes plaintext.
     Ignore,
 }
 
+/// What a codec can show a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Each codec feature uses its own.
+pub(crate) enum Records {
+    /// Bytes the codec does not read.
+    Opaque,
+    /// A Protobuf record of a type the decoder was not told.
+    UntypedProtobuf,
+    /// Avro or JSON values.
+    Values,
+    /// Protobuf messages, where a field has presence and a default.
+    Protobuf,
+}
+
 impl RulePolicy {
-    /// Apply the policy to `schema`, the writer schema of `subject` (if known).
-    #[cfg_attr(
-        not(any(
-            feature = "confluent",
-            feature = "avro",
-            feature = "json",
-            feature = "protobuf"
-        )),
-        allow(dead_code)
-    )]
-    pub(crate) fn check(
+    /// Apply the policy to `schema`, the writer schema of `subject` (if known),
+    /// returning the rules to run on every record.
+    pub(crate) async fn prepare(
         self,
         schema: &Schema,
         subject: Option<&str>,
         direction: Direction,
-    ) -> Result<()> {
-        let Some(rules) = schema.rule_set.as_deref() else {
-            return Ok(());
-        };
-        let applicable: Vec<&Rule> = rules.applicable(direction).collect();
-        if applicable.is_empty() {
-            return Ok(());
+        records: Records,
+    ) -> Result<CompiledRules> {
+        let set = schema.rule_set.as_deref();
+        let mut rules: Vec<&Rule> = set
+            .into_iter()
+            .flat_map(|set| set.applicable(direction))
+            .collect();
+        if rules.is_empty() {
+            return Ok(CompiledRules::default());
         }
-        let summary = RuleSummary(&applicable).to_string();
-        match self {
-            Self::Refuse => Err(SchemaRegError::rule_refused(
-                subject.or(schema.subject.as_deref()),
-                summary,
-            )),
-            Self::Ignore => {
-                tracing::warn!(
-                    rules = %summary,
-                    ?direction,
-                    "data-contract rules ignored by RulePolicy::Ignore"
-                );
-                Ok(())
-            }
+        if direction == Direction::Read {
+            // Confluent's clients undo on read, last rule first.
+            rules.reverse();
         }
+        if self == Self::Ignore {
+            let summary = rules.iter().map(|r| r.summary()).collect::<Vec<_>>();
+            tracing::warn!(
+                rules = %summary.join(", "),
+                ?direction,
+                "data-contract rules ignored by RulePolicy::Ignore"
+            );
+            return Ok(CompiledRules::default());
+        }
+        let subject = subject.or(schema.subject.as_deref());
+        let refused: Vec<String> = rules
+            .iter()
+            .filter_map(|r| {
+                let encoding = set.is_some_and(|s| s.encoding_rules.iter().any(|e| ptr::eq(e, *r)));
+                let reason = if encoding {
+                    "this crate runs no encoding rules"
+                } else {
+                    r.refusal(records)?
+                };
+                Some(format!("{}: {reason}", r.summary()))
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(SchemaRegError::rule_refused(subject, refused.join("; ")));
+        }
+        CompiledRules::compile(&rules, subject, direction, records).await
     }
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "confluent",
-        feature = "avro",
-        feature = "json",
-        feature = "protobuf"
-    )),
-    allow(dead_code)
-)]
-struct RuleSummary<'a>(&'a [&'a Rule]);
+impl Rule {
+    /// Name, type, kind and mode. Registry-controlled text: escaped, so a name
+    /// cannot forge a log line. Never the expression or a parameter.
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "{} ({} {} {})",
+            self.name.escape_debug(),
+            self.rule_type.escape_debug(),
+            self.kind.as_str().escape_debug(),
+            self.mode.as_str().escape_debug()
+        )
+    }
 
-impl fmt::Display for RuleSummary<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, r) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            // Registry-controlled text: escaped, so a name cannot forge a line.
-            write!(
-                f,
-                "{} ({} {} {})",
-                r.name.escape_debug(),
-                r.rule_type.escape_debug(),
-                r.kind.as_str().escape_debug(),
-                r.mode.as_str().escape_debug()
-            )?;
+    /// Why this rule cannot run on `records`, before looking at its body.
+    fn refusal(&self, records: Records) -> Option<&'static str> {
+        if self.rule_type != "CEL" || self.kind != RuleKind::Condition {
+            return Some("this crate runs only CEL conditions");
         }
-        Ok(())
+        if !matches!(
+            self.mode,
+            RuleMode::Write | RuleMode::Read | RuleMode::WriteRead
+        ) {
+            return Some("unknown mode");
+        }
+        match records {
+            Records::Opaque => Some("this codec does not read the record; use a typed codec"),
+            Records::UntypedProtobuf => {
+                Some("the message type is unknown; set expected_descriptor on the decoder")
+            }
+            Records::Values | Records::Protobuf if cfg!(feature = "cel") => None,
+            Records::Values | Records::Protobuf => {
+                Some("enable schemreg's `cel` feature to run CEL conditions")
+            }
+        }
     }
 }
 
@@ -358,28 +431,39 @@ mod tests {
         Schema::new(SchemaId::new(1), SchemaType::Avro, "\"string\"").with_rule_set(rules)
     }
 
-    #[test]
-    fn write_rules_refuse_encoding_but_not_decoding() {
-        let s = schema(RuleSet::domain([Rule::new(
+    async fn prepare(policy: RulePolicy, rules: RuleSet, direction: Direction) -> Result<()> {
+        policy
+            .prepare(&schema(rules), None, direction, Records::Opaque)
+            .await
+            .map(|rules| assert!(rules.is_empty()))
+    }
+
+    #[tokio::test]
+    async fn write_rules_refuse_encoding_but_not_decoding() {
+        let set = RuleSet::domain([Rule::new(
             "checkSsn",
             RuleKind::Condition,
             RuleMode::Write,
             "CEL",
-        )]));
-        let err = RulePolicy::Refuse
-            .check(&s, None, Direction::Write)
+        )]);
+        let err = prepare(RulePolicy::Enforce, set.clone(), Direction::Write)
+            .await
             .unwrap_err();
         assert!(err.is_rule_refused() && !err.is_retryable(), "{err}");
         assert!(
             err.to_string().contains("checkSsn (CEL CONDITION WRITE)"),
             "{err}"
         );
-        assert!(RulePolicy::Refuse.check(&s, None, Direction::Read).is_ok());
-        assert!(RulePolicy::Ignore.check(&s, None, Direction::Write).is_ok());
+        for (policy, direction) in [
+            (RulePolicy::Enforce, Direction::Read),
+            (RulePolicy::Ignore, Direction::Write),
+        ] {
+            prepare(policy, set.clone(), direction).await.unwrap();
+        }
     }
 
-    #[test]
-    fn unknown_modes_fail_closed_and_disabled_or_migration_rules_do_not() {
+    #[tokio::test]
+    async fn unknown_modes_fail_closed_and_disabled_or_migration_rules_do_not() {
         let mut disabled = Rule::new("off", RuleKind::Transform, RuleMode::WriteRead, "ENCRYPT");
         disabled.disabled = true;
         let mut set = RuleSet::domain([disabled]);
@@ -389,11 +473,9 @@ mod tests {
             RuleMode::Upgrade,
             "JSONATA",
         ));
-        assert!(
-            RulePolicy::Refuse
-                .check(&schema(set), None, Direction::Write)
-                .is_ok()
-        );
+        prepare(RulePolicy::Enforce, set, Direction::Write)
+            .await
+            .unwrap();
 
         let odd = RuleSet::domain([Rule::new(
             "x",
@@ -401,20 +483,42 @@ mod tests {
             RuleMode::from("SOMETIMES"),
             "X",
         )]);
-        assert!(
-            RulePolicy::Refuse
-                .check(&schema(odd.clone()), None, Direction::Read)
-                .is_err()
-        );
-        assert!(
-            RulePolicy::Refuse
-                .check(&schema(odd), None, Direction::Write)
-                .is_err()
-        );
+        for direction in [Direction::Read, Direction::Write] {
+            prepare(RulePolicy::Enforce, odd.clone(), direction)
+                .await
+                .unwrap_err();
+        }
     }
 
-    #[test]
-    fn refusals_omit_rule_bodies_and_escape_names() {
+    #[tokio::test]
+    async fn encoding_rules_are_refused_and_enable_at_is_honoured() {
+        // Even a condition: it would run on the payload, not on the record.
+        let mut set = RuleSet::default();
+        set.encoding_rules
+            .push(Rule::new("whole", RuleKind::Condition, RuleMode::WriteRead, "CEL").expr("true"));
+        for (enable_at, refused) in [
+            (None, true),
+            (Some("ALL"), true),
+            (Some("CLIENT"), true),
+            (Some("SOMEWHERE_NEW"), true),
+            (Some("GATEWAY"), false),
+            (Some("NONE"), false),
+        ] {
+            set.enable_at = enable_at.map(str::to_owned);
+            let got = RulePolicy::Enforce
+                .prepare(
+                    &schema(set.clone()),
+                    None,
+                    Direction::Write,
+                    Records::Values,
+                )
+                .await;
+            assert_eq!(got.is_err(), refused, "{enable_at:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refusals_omit_rule_bodies_and_escape_names() {
         let mut rule = Rule::new(
             "evil\nname",
             RuleKind::Transform,
@@ -424,13 +528,13 @@ mod tests {
         .expr("secret-marker-expr");
         rule.params
             .insert("key".into(), "secret-marker-param".into());
-        let err = RulePolicy::Refuse
-            .check(
-                &schema(RuleSet::domain([rule.clone()])),
-                None,
-                Direction::Write,
-            )
-            .unwrap_err();
+        let err = prepare(
+            RulePolicy::Enforce,
+            RuleSet::domain([rule.clone()]),
+            Direction::Write,
+        )
+        .await
+        .unwrap_err();
         let text = format!("{err} {err:?}");
         assert!(!text.contains("secret-marker"), "{text}");
         assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text}");
@@ -438,7 +542,7 @@ mod tests {
 
         // The opt-out warning logs this same summary as its `rules` field.
         // Asserted directly: capturing the log races other tests' callsites.
-        let summary = RuleSummary(&[&rule]).to_string();
+        let summary = rule.summary();
         assert!(summary.contains("evil\\nname"), "{summary}");
         assert!(!summary.contains("secret-marker"), "{summary}");
         assert!(

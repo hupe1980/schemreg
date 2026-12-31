@@ -1,5 +1,5 @@
 //! CPU costs only. Each warm group asserts that registry traffic stayed flat.
-#[path = "../examples/support/mod.rs"]
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -174,7 +174,10 @@ fn bench(c: &mut Criterion) {
         let frame = rt.block_on(enc.encode(&text, TOPIC, VALUE, ())).unwrap();
         rt.block_on(header_enc.prepare(TOPIC, VALUE)).unwrap();
         let mut headers = Headers::new();
-        assert_eq!(dec.decode::<String>(frame.clone()).unwrap(), text);
+        assert_eq!(
+            rt.block_on(dec.decode::<String>(frame.clone())).unwrap(),
+            text
+        );
         let calls = r.reads.load(Ordering::Relaxed);
         group.bench_function("protobuf/prepared", |b| {
             b.iter(|| enc.try_encode(black_box(&text), TOPIC, VALUE, ()).unwrap())
@@ -194,7 +197,7 @@ fn bench(c: &mut Criterion) {
             })
         });
         group.bench_function("protobuf/decode", |b| {
-            b.iter(|| dec.decode::<String>(frame.clone()).unwrap())
+            b.iter(|| dec.try_decode::<String>(frame.clone()).unwrap())
         });
         assert_eq!(r.reads.load(Ordering::Relaxed), calls);
         if size == 1024 {
@@ -207,5 +210,72 @@ fn bench(c: &mut Criterion) {
         }
     }
 }
-criterion_group!(benches, bench);
+/// What a CEL condition adds to a small JSON and Avro record.
+#[cfg(all(feature = "cel", feature = "testing"))]
+fn bench_rules(c: &mut Criterion) {
+    use schemreg::testing::InMemoryRegistry;
+    use schemreg::{Rule, RuleKind, RuleMode, RuleSet};
+
+    #[derive(serde::Serialize)]
+    struct Order {
+        id: String,
+        amount: i64,
+        tags: Vec<String>,
+    }
+    let order = Order {
+        id: "order-1".into(),
+        amount: 5,
+        tags: vec!["a".into(), "b".into(), "c".into()],
+    };
+    let json = r#"{"type":"object"}"#;
+    let avro = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"string"},
+        {"name":"amount","type":"long"},{"name":"tags","type":{"type":"array","items":"string"}}]}"#;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("rules");
+    for (label, expr) in [
+        ("none", None),
+        ("compare", Some("message.amount > 0")),
+        (
+            "regex_and_loop",
+            Some("message.id.matches('^order-[0-9]+$') && message.tags.all(t, size(t) < 9)"),
+        ),
+    ] {
+        let rules = expr.map(|e| {
+            RuleSet::domain([
+                Rule::new("check", RuleKind::Condition, RuleMode::Write, "CEL").expr(e),
+            ])
+        });
+        let registry = |kind, schema: &str| {
+            InMemoryRegistry::builder()
+                .schema_with_contract("orders-value", schema, kind, None, rules.clone())
+                .build()
+        };
+        let enc = JsonSchemaEncoder::builder()
+            .registry(registry(SchemaType::Json, json))
+            .schema(json)
+            .build()
+            .unwrap();
+        rt.block_on(enc.prepare(TOPIC, VALUE)).unwrap();
+        group.bench_function(format!("json/{label}"), |b| {
+            b.iter(|| enc.try_encode(black_box(&order), TOPIC, VALUE, ()).unwrap())
+        });
+        let enc = AvroSchemaEncoder::builder()
+            .registry(registry(SchemaType::Avro, avro))
+            .schema(avro)
+            .build()
+            .unwrap();
+        rt.block_on(enc.prepare(TOPIC, VALUE)).unwrap();
+        group.bench_function(format!("avro/{label}"), |b| {
+            b.iter(|| enc.try_encode(black_box(&order), TOPIC, VALUE, ()).unwrap())
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(all(feature = "cel", feature = "testing")))]
+fn bench_rules(_: &mut Criterion) {}
+
+criterion_group!(benches, bench, bench_rules);
 criterion_main!(benches);

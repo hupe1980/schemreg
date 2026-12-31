@@ -1,7 +1,11 @@
 +++
 title = "Migrating to 0.12"
 description = "Upgrade schemreg 0.11 to 0.12: one encode/decode shape for every codec, schema-ID headers kept in sync, unified cache sizing, data-contract refusal."
-weight = 15
+in_search_index = false
+weight = 17
+
+[extra]
+legacy = true
 +++
 
 0.12 is a deliberate hard cut. Every codec now has the same shape, and the

@@ -26,15 +26,14 @@
 //! ```
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use krafka::Headers;
 use krafka::serdes::{Serializer, TypedDeserializer};
+use schemreg::testing::InMemoryRegistry;
 use schemreg::{
-    AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, RecordHeaders, Result, Schema, SchemaId,
-    SchemaIdPlacement, SchemaReference, SchemaRegError, SchemaRegistryClient, SchemaType,
-    SchemaVersion, WireRecord,
+    AvroSchemaDecoder, AvroSchemaEncoder, EncodeTarget, RecordHeaders, SchemaIdPlacement,
+    SchemaRegError, SchemaRegistryClient, SchemaType, WireRecord,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -53,6 +52,23 @@ fn failed(e: SchemaRegError) -> krafka::KrafkaError {
     krafka::KrafkaError::serialization(e.to_string())
 }
 
+/// krafka's header list, as schemreg's encoders see it. A newtype because
+/// neither the trait nor the type is ours.
+struct KrafkaHeaders<'a>(&'a mut Headers);
+
+impl RecordHeaders for KrafkaHeaders<'_> {
+    fn remove_header(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+    fn push_header(&mut self, name: &'static str, value: Bytes) {
+        self.0.append(name, Some(value));
+    }
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        let last = self.0.iter().filter(|(key, _)| *key == name).last();
+        last.and_then(|(_, value)| value).map(|v| &v[..])
+    }
+}
+
 /// Encodes record values inside krafka's synchronous hook. Where the schema
 /// identifier goes — prefix or header — is the encoder's configuration.
 struct AvroSerializer<C>(AvroSchemaEncoder<C>);
@@ -60,7 +76,7 @@ struct AvroSerializer<C>(AvroSchemaEncoder<C>);
 impl<T: Serialize, C: SchemaRegistryClient> Serializer<T> for AvroSerializer<C> {
     fn serialize(&self, topic: &str, headers: &mut Headers, value: &T) -> krafka::Result<Bytes> {
         self.0
-            .try_encode(value, topic, EncodeTarget::Value, headers)
+            .try_encode(value, topic, EncodeTarget::Value, KrafkaHeaders(headers))
             .map_err(failed)
     }
 }
@@ -84,53 +100,27 @@ where
         is_key: bool,
     ) -> krafka::Result<T> {
         let target = EncodeTarget::from_is_key(is_key);
-        let record = WireRecord::from_headers(target, payload, headers);
+        let headers = headers.iter().map(|(k, v)| (k, v.map(|v| &v[..])));
+        let record = WireRecord::from_header_iter(target, payload, headers);
         self.0.decode(record).await.map_err(failed)
-    }
-}
-
-// ── An in-memory registry, standing in for Confluent Schema Registry ──────
-
-struct InMemory(Arc<Schema>);
-
-impl SchemaRegistryClient for InMemory {
-    async fn get_schema_by_id(&self, _: SchemaId) -> Result<Arc<Schema>> {
-        Ok(Arc::clone(&self.0))
-    }
-    async fn get_latest_schema(&self, _: &str) -> Result<Arc<Schema>> {
-        Ok(Arc::clone(&self.0))
-    }
-    async fn get_schema_by_version(&self, _: &str, _: SchemaVersion) -> Result<Arc<Schema>> {
-        Ok(Arc::clone(&self.0))
-    }
-    async fn register_schema(
-        &self,
-        _: &str,
-        _: &str,
-        _: SchemaType,
-        _: &[SchemaReference],
-    ) -> Result<SchemaId> {
-        Ok(SchemaId::new(1))
     }
 }
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let registry = Arc::new(InMemory(Arc::new(Schema::new(
-        1u32,
-        SchemaType::Avro,
-        ORDER_SCHEMA,
-    ))));
+    let registry = InMemoryRegistry::builder()
+        .schema("orders-value", ORDER_SCHEMA, SchemaType::Avro)
+        .build();
     let order = Order {
         id: "order-1".into(),
         quantity: 3,
     };
     let deserializer: AvroDeserializer<_, Order> =
-        AvroDeserializer(AvroSchemaDecoder::new(Arc::clone(&registry)), PhantomData);
+        AvroDeserializer(AvroSchemaDecoder::new(registry.clone()), PhantomData);
 
     for placement in [SchemaIdPlacement::Prefix, SchemaIdPlacement::Header] {
         let encoder = AvroSchemaEncoder::builder()
-            .registry(Arc::clone(&registry))
+            .registry(registry.clone())
             .schema(ORDER_SCHEMA)
             .placement(placement)
             .build()?;
@@ -140,23 +130,24 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let serializer = AvroSerializer(encoder);
 
         // Headers copied from an upstream record — its schema-id header (id 99) too.
-        let mut headers: Headers = vec![
-            ("trace-id".into(), Some(Bytes::from_static(b"abc"))),
-            (
-                "__value_schema_id".into(),
-                Some(Bytes::from_static(&[0, 0, 0, 0, 99])),
-            ),
-        ];
+        let mut headers = Headers::new();
+        headers.append("trace-id", Some(Bytes::from_static(b"abc")));
+        headers.append(
+            "__value_schema_id",
+            Some(Bytes::from_static(&[0, 0, 0, 0, 99])),
+        );
 
         // Per record, inside krafka: synchronous, no registry round-trip.
         let payload = serializer.serialize("orders", &mut headers, &order)?;
-        let schema_header = headers.header("__value_schema_id");
+        let schema_header = headers.get("__value_schema_id").flatten().cloned();
         println!("{placement:?}: payload {payload:02x?}, schema-id header {schema_header:02x?}");
         match placement {
             // The prefix names the schema; the stale header is gone.
             SchemaIdPlacement::Prefix => assert_eq!(schema_header, None),
             // The header names this record's schema, not the upstream one.
-            SchemaIdPlacement::Header => assert_eq!(schema_header, Some(&[0, 0, 0, 0, 1][..])),
+            SchemaIdPlacement::Header => {
+                assert_eq!(schema_header.as_deref(), Some(&[0, 0, 0, 0, 1][..]))
+            }
         }
         // `trace-id` survives, and there is never a second schema-id header.
         assert_eq!(headers.len(), 1 + usize::from(schema_header.is_some()));

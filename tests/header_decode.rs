@@ -221,7 +221,7 @@ async fn protobuf_reads_the_index_path_from_wherever_the_placement_keeps_it() {
         let unframed = decoder.unframe(record.clone()).unwrap();
         assert_eq!(unframed.message_indexes, vec![1, 0], "{name}");
         assert_eq!(unframed.payload, bare, "{name}");
-        let ts: Timestamp = decoder.decode(record).unwrap();
+        let ts: Timestamp = decoder.decode(record).await.unwrap();
         assert_eq!(ts.seconds, 5, "{name}");
     }
 }
@@ -346,7 +346,10 @@ async fn header_placement_round_trips_through_every_decoder() {
         .await
         .unwrap();
     let record = WireRecord::from_headers(target, payload, &headers);
-    let ts: Timestamp = ProtobufSchemaDecoder::new(proto).decode(record).unwrap();
+    let ts: Timestamp = ProtobufSchemaDecoder::new(proto)
+        .decode(record)
+        .await
+        .unwrap();
     assert_eq!(ts.seconds, 9);
 }
 

@@ -48,7 +48,7 @@ impl CacheStats {
         let total = self.hits + self.misses + self.coalesced;
         // Precision loss only beyond 2^53 lookups.
         #[allow(clippy::cast_precision_loss)]
-        (total > 0).then(|| self.hits as f64 / total as f64)
+        (total > 0).then_some(self.hits as f64 / total as f64)
     }
 }
 

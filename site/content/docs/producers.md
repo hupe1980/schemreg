@@ -6,7 +6,8 @@ weight = 3
 
 Three builder settings, the same on every encoder, decide what a producer
 writes: which identifier a subject resolves to, which wire format carries it,
-and where it travels. Each defaults to the safest answer.
+and where it travels. The defaults match Confluent's Java serializers, so
+the default resolution **registers schemas**.
 
 ## 1. Which identifier does this subject resolve to?
 
@@ -26,10 +27,9 @@ Select the metadata with `.latest_metadata("major", "2")` on the builder; see
 
 ### The default writes to your registry
 
-`AutoRegister` is idempotent — re-registering identical content returns the
-existing ID. The risk is the case where the content is *not* identical: a field
-added on a local branch, a namespace typo. There, a producer process silently
-creates a new version in production.
+Registering identical content returns the existing ID. With different content,
+such as a field added on a local branch, `AutoRegister` creates a new version in
+production.
 
 `LookupOnly` turns that into a startup failure:
 
@@ -44,12 +44,8 @@ let encoder = AvroSchemaEncoder::builder()
 ```
 
 An unregistered schema fails at the first encode with an error for which
-`is_not_found()` is `true` and `is_retryable()` is `false` — so a retry loop
-stops rather than spinning, and the process dies at startup instead of writing
-records nobody registered a schema for.
-
-Where the registry is a governance boundary, grant the producer read-only
-credentials and set this. It is the single most consequential setting here.
+`is_not_found()` is `true` and `is_retryable()` is `false`. Pair it with
+read-only registry credentials.
 
 ### `UseLatestVersion` writes with the head's schema
 
@@ -66,18 +62,38 @@ nothing is framed.
 | Already serialized bytes | The registry format must match the declared type. The caller must ensure the bytes conform. |
 
 Disabling JSON validation skips value checks. The format check still runs.
-A producer error is preferable to publishing an ID that a validating consumer
-cannot use. Call `invalidate_subject` and prepare again after a rollout.
 
 ### Resolution is cached per subject
 
 The first encode for a subject resolves it; the rest are served from a bounded,
-coalescing in-memory map, so concurrent calls share one resolution. A reference closure or GUID lookup can require additional requests. Under `UseLatestVersion`, `invalidate_subject` is how a long-lived
-producer picks up a newer head without a restart:
+coalescing in-memory map, so concurrent calls share one resolution. A reference
+closure or GUID lookup can require additional requests.
+
+A registered ID never changes, so `AutoRegister` and `LookupOnly` keep it. The
+latest version does change. `UseLatestVersion` and `UseLatestWithMetadata`
+look it up again once the cached answer is older than `latest_ttl`, one minute
+by default, as Confluent's `latest.cache.ttl.sec` does:
 
 ```rust,ignore
-encoder.invalidate_subject("orders-value");
+let encoder = AvroSchemaEncoder::builder()
+    .registry(cached.clone())
+    .schema(ORDER_SCHEMA)
+    .resolution(SchemaResolution::UseLatestVersion)
+    .latest_ttl(Duration::from_secs(300))
+    .build()?;
+
+encoder.invalidate_subject("orders-value");   // or: look it up on the next encode
 ```
+
+| When the entry is due | Result |
+|---|---|
+| The registry answers | The new answer is used |
+| A retryable failure (outage, throttling) | The version already in use stays for another period, with a warning |
+| A permanent failure (deleted subject, refused rules) | The entry is dropped and the call fails |
+
+Only `encode` and `prepare` look anything up. `try_encode` uses the cached
+version however old it is, so a producer built on a synchronous serializer hook
+follows new versions by calling `prepare` periodically.
 
 `prepare(topic, target)` resolves a subject ahead of time. Call it at startup to
 surface a missing or unreadable subject before the first record, and before
@@ -106,11 +122,9 @@ A GUID is a fingerprint of the schema rather than a per-registry counter, so
 records framed this way stay readable after a cluster migration or a
 cross-region replication that would otherwise need every prefix rewritten.
 
-In the *prefix*, `SchemaGuid` writes bytes no Confluent serializer writes by
-default — Confluent's own GUID placement is the header. Current Confluent
-deserializers read both; consumers older than Confluent Platform 8 read
-neither. When the consumers are Confluent clients, header placement with
-`SchemaGuid` matches what they produce themselves.
+Confluent's serializers put a GUID in the header, not the prefix. Current
+Confluent deserializers read both; consumers older than Confluent Platform 8 read
+neither.
 
 Against a registry that reports no GUID this is a `NotSupported` error, never a
 frame built from an invented identifier. Combined with `AutoRegister` it costs
