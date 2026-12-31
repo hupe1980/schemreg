@@ -2,7 +2,7 @@
 title = "Migrating to 0.9"
 description = "Upgrade path from schemreg 0.8 to 0.9: stricter UseLatestVersion, exact JSON reference matching and redacted validation errors."
 in_search_index = false
-weight = 18
+weight = 20
 [extra]
 legacy = true
 +++

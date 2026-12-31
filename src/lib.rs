@@ -23,13 +23,13 @@
 //! | Registry clients | [`ConfluentSchemaRegistry`], [`ApicurioSchemaRegistry`], [`AwsGlueSchemaRegistry`] |
 //! | Abstraction | [`SchemaRegistryClient`], [`DynSchemaRegistryClient`], [`GlueSchemaRegistryClient`] |
 //! | Caching | [`CachedSchemaRegistry`], [`CachedGlueSchemaRegistry`], [`AnySchemaCache`] |
-//! | Codecs | [`ConfluentSchemaEncoder`] (bytes you serialized), [`AvroSchemaEncoder`], [`AvroSchemaDecoder`], [`JsonSchemaEncoder`], [`JsonSchemaDecoder`], [`ProtobufSchemaEncoder`], [`ProtobufSchemaDecoder`] |
+//! | Codecs | [`ConfluentSchemaEncoder`] (bytes you serialized), [`AvroSchemaEncoder`], [`AvroSchemaDecoder`], [`JsonSchemaEncoder`], [`JsonSchemaDecoder`], [`ProtobufSchemaEncoder`], [`ProtobufSchemaDecoder`], [`DynamicProtobufDecoder`] |
 //! | Producer policy | [`SchemaResolution`] — register, look up, follow the subject head, or select it by metadata; [`Framing`] — v0 or v1 |
 //! | Record headers | [`RecordHeaders`] — what every encoder writes the schema-id header into, and [`WireRecord`] reads it from, header-first |
 //! | Framing-only decode | [`WireFormatDecoder`] |
-//! | Data contracts | [`RulePolicy`] — refuse (default) or ignore schemas whose rules would apply; [`ContractMetadata`], [`RuleSet`] |
+//! | Data contracts | [`RulePolicy`] — run CEL conditions (feature `cel`) and refuse every other rule (default), or ignore them; [`ContractMetadata`], [`RuleSet`] |
 //! | Observability | [`CacheStats`] from every cache's `stats()`; `tracing` spans on cache fills and registry requests |
-//! | Resilience | [`RetryPolicy`] — retry budget, jittered back-off, `Retry-After` (with `confluent` or `apicurio`) |
+//! | Resilience | [`RetryPolicy`] — retry budget, jittered back-off, `Retry-After`; several endpoints with failover via the builders' `urls` (with `confluent` or `apicurio`) |
 //!
 //! # Cargo features
 //!
@@ -45,6 +45,8 @@
 //! | `avro` | Avro serialise/deserialise via `apache-avro`, with schema-reference resolution |
 //! | `json` | JSON Schema validate/serialise via `jsonschema` |
 //! | `protobuf` | Protobuf serialise/deserialise via `prost`, with the message-index path derived from the descriptor |
+//! | `cel` | Data-contract CEL conditions in the Avro, JSON and Protobuf codecs; see [`contract`] |
+//! | `protobuf-dynamic` | [`DynamicProtobufDecoder`] — decode without generated types, compiling the registered `.proto` and its imports via `protox` |
 //! | `testing` | [`testing::InMemoryRegistry`] — a Confluent-semantics registry for your tests, with read-only mode, call counters and failure rehearsal |
 //!
 //! # Quick start
@@ -89,8 +91,8 @@
 //! let order: Order = decoder.decode(record).await?;
 //! ```
 //!
-//! Three settings decide what happens before a byte is written, and each
-//! defaults to the least surprising answer. [`SchemaResolution`] answers
+//! Three settings decide what happens before a byte is written; the defaults
+//! match Confluent's Java serializers. [`SchemaResolution`] answers
 //! *which identifier does this subject resolve to*:
 //! [`AutoRegister`](SchemaResolution::AutoRegister) (the default, and the one
 //! that writes), [`LookupOnly`](SchemaResolution::LookupOnly),
@@ -136,8 +138,8 @@
 //!   placement — the v0 prefix, the v1 prefix and header mode, with every
 //!   Protobuf message-index shape — is tested against bytes produced by the
 //!   official `confluent-kafka` serializers on Confluent Platform 8, decoded
-//!   *and* re-encoded byte-identically. The Glue framing is pinned only by
-//!   vectors derived from its specification.
+//!   *and* re-encoded byte-identically. Glue frames are exchanged with the AWS
+//!   Java serializer in both directions.
 //! - **Header-first decoding.** Every decoder takes a [`WireRecord`]; when it
 //!   carries a `__key_schema_id` / `__value_schema_id` header (the last one, if
 //!   repeated) the identifier comes from there, otherwise from the prefix — the
@@ -207,6 +209,7 @@ pub mod retry;
 pub mod tls {
     pub use reqwest::{Certificate, Identity};
 }
+mod rules;
 pub mod stats;
 pub mod subject;
 #[cfg(feature = "testing")]
@@ -261,7 +264,7 @@ pub use glue::{
     feature = "json",
     feature = "protobuf"
 ))]
-pub use resolver::{Framing, SchemaResolution};
+pub use resolver::{DEFAULT_LATEST_TTL, Framing, SchemaResolution};
 #[cfg(any(feature = "confluent", feature = "apicurio"))]
 pub use retry::{DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES, RetryPolicy};
 pub use stats::CacheStats;
@@ -302,5 +305,10 @@ pub use protobuf::{
     ProtobufSchemaEncoderBuilder, UnframedProtobuf, message_index_path,
 };
 
+#[cfg(feature = "protobuf-dynamic")]
+pub use protobuf::{DynamicProtobufDecoder, DynamicProtobufDecoderBuilder};
+
 #[cfg(feature = "json")]
-pub use json::{JsonSchemaDecoder, JsonSchemaEncoder, JsonSchemaEncoderBuilder};
+pub use json::{
+    JsonSchemaDecoder, JsonSchemaDecoderBuilder, JsonSchemaEncoder, JsonSchemaEncoderBuilder,
+};

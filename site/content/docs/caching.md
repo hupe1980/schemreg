@@ -1,7 +1,7 @@
 +++
 title = "Schema registry caching and invalidation"
 description = "Which Kafka schema lookups are cached? Learn when schemreg fetches a writer, how to prepare a decoder by ID or GUID, and how to invalidate stale entries."
-weight = 6
+weight = 7
 +++
 
 ## Which schema lookups are cached?
@@ -31,7 +31,7 @@ ID, so a later ID lookup may still need a request.
 
 ## How do I recover from a cold decoder?
 
-Avro and validating JSON decoders keep their own parsed schemas. When
+Every decoder keeps its own cache of writer schemas. When
 `err.missing_schema_key()` returns a key, call `decoder.prepare(key).await`
 on the same decoder before retrying. Warming the registry alone does not
 prepare a codec. See [deferred lookups](@/docs/kafka-integration.md#how-do-i-defer-a-schema-lookup).
@@ -62,6 +62,14 @@ if let Err(e) = cached.warm_cache([1u32, 2, 3]).await {
 ```
 
 Warming attempts every ID. Inspect the failures and retry only transient errors.
+
+## Do cached answers expire?
+
+Schemas by ID or GUID never do, because the registry never changes them. The
+one answer that changes is the latest version an encoder follows under
+`UseLatestVersion` or `UseLatestWithMetadata`. It is
+[looked up again](@/docs/producers.md#resolution-is-cached-per-subject) after
+`latest_ttl`, one minute by default.
 
 ## How do I invalidate cached schemas?
 

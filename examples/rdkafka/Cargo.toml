@@ -1,0 +1,18 @@
+# Producing and consuming with rdkafka — run by `just examples`.
+#
+# Its own package, not an example of the crate: rdkafka builds librdkafka from
+# C sources, which stays out of schemreg's dependency graph this way.
+[package]
+name         = "schemreg-rdkafka-example"
+version      = "0.0.0"
+edition      = "2024"
+publish      = false
+
+[dependencies]
+schemreg = { path = "../..", features = ["avro", "testing"] }
+rdkafka  = { version = "0.40", default-features = false, features = ["tokio"] }
+bytes    = "1"
+serde    = { version = "1", features = ["derive"] }
+tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[workspace]

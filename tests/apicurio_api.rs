@@ -8,12 +8,26 @@
 #![cfg(feature = "apicurio")]
 
 use schemreg::apicurio::{ApicurioIdKind, ApicurioSchemaRegistry};
-use schemreg::{CompatibilityLevel, SchemaId, SchemaRegistryClient, SchemaType, SchemaVersion};
-use wiremock::matchers::{body_string, header, method, path, query_param};
+use schemreg::{
+    CompatibilityLevel, SchemaId, SchemaReference, SchemaRegistryClient, SchemaType, SchemaVersion,
+};
+use wiremock::matchers::{body_string, header, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const V3: &str = "/apis/registry/v3";
 const AVRO: &str = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"string"}]}"#;
+
+/// A mock server whose schemas have no references unless a test says so.
+async fn start_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/ids/[a-zA-Z]+/\d+/references$"))
+        .respond_with(json(serde_json::json!([])))
+        .with_priority(200)
+        .mount(&server)
+        .await;
+    server
+}
 
 fn client(server: &MockServer) -> ApicurioSchemaRegistry {
     ApicurioSchemaRegistry::builder()
@@ -43,7 +57,7 @@ fn json(body: serde_json::Value) -> ResponseTemplate {
 /// a version search by content ID does.
 #[tokio::test]
 async fn get_schema_by_id_resolves_a_content_id_by_default() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!("{V3}/search/versions")))
         .and(query_param("contentId", "7"))
@@ -73,7 +87,7 @@ async fn get_schema_by_id_resolves_a_content_id_by_default() {
 /// A content ID no version holds is "not found", not a guess.
 #[tokio::test]
 async fn an_unknown_content_id_is_not_found() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!("{V3}/search/versions")))
         .respond_with(json(serde_json::json!({ "count": 0, "versions": [] })))
@@ -91,7 +105,7 @@ async fn an_unknown_content_id_is_not_found() {
 /// in a header, and only when asked.
 #[tokio::test]
 async fn get_schema_by_id_with_global_ids_asks_for_the_artifact_type_header() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!("{V3}/ids/globalIds/7")))
         .and(query_param("returnArtifactType", "true"))
@@ -117,7 +131,7 @@ async fn get_schema_by_id_with_global_ids_asks_for_the_artifact_type_header() {
 /// Dereferencing is off unless asked for, because it changes the bytes returned.
 #[tokio::test]
 async fn dereferencing_is_off_by_default_and_opt_in_per_client() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!("{V3}/ids/globalIds/7")))
         .and(query_param("references", "DEREFERENCE"))
@@ -155,7 +169,7 @@ async fn dereferencing_is_off_by_default_and_opt_in_per_client() {
 /// version by its global ID, never from a second `branch=latest`.
 #[tokio::test]
 async fn get_latest_schema_reads_metadata_then_that_versions_content() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     let base = format!("{V3}/groups/default/artifacts/orders-value/versions/branch=latest");
 
     Mock::given(method("GET"))
@@ -211,7 +225,7 @@ async fn get_latest_schema_reads_metadata_then_that_versions_content() {
 /// `branch=latest`, and a literal `-1` is rejected by the server.
 #[tokio::test]
 async fn a_negative_version_resolves_to_the_latest_branch() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!(
             "{V3}/groups/g/artifacts/a/versions/branch=latest"
@@ -241,7 +255,7 @@ async fn a_negative_version_resolves_to_the_latest_branch() {
 /// carrying the schema text as the raw request body.
 #[tokio::test]
 async fn lookup_schema_posts_the_content_to_the_version_search() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("POST"))
         .and(path(format!("{V3}/search/versions")))
         .and(query_param("canonical", "false"))
@@ -281,7 +295,7 @@ async fn lookup_schema_posts_the_content_to_the_version_search() {
 /// group or artifact that does not exist at all.
 #[tokio::test]
 async fn lookup_schema_reports_absence_as_ok_none() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("POST"))
         .and(path(format!("{V3}/search/versions")))
         .respond_with(json(serde_json::json!({ "count": 0, "versions": [] })))
@@ -295,7 +309,7 @@ async fn lookup_schema_reports_absence_as_ok_none() {
             .is_none()
     );
 
-    let missing = MockServer::start().await;
+    let missing = start_server().await;
     Mock::given(method("POST"))
         .and(path(format!("{V3}/search/versions")))
         .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
@@ -317,7 +331,7 @@ async fn lookup_schema_reports_absence_as_ok_none() {
 /// Registration must be idempotent, which is what `FIND_OR_CREATE_VERSION` buys.
 #[tokio::test]
 async fn register_schema_is_idempotent_via_if_exists() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("POST"))
         .and(path(format!("{V3}/groups/default/artifacts")))
         .and(query_param("ifExists", "FIND_OR_CREATE_VERSION"))
@@ -351,7 +365,7 @@ async fn rule_violations_classify_as_incompatible_or_invalid() {
         ),
         ("Syntax or semantic violation for Avro artifact.", false),
     ] {
-        let server = MockServer::start().await;
+        let server = start_server().await;
         Mock::given(method("POST"))
             .and(path(format!("{V3}/groups/default/artifacts")))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
@@ -378,7 +392,7 @@ async fn rule_violations_classify_as_incompatible_or_invalid() {
 /// `u32`. Truncating would produce a valid-looking ID pointing at nothing.
 #[tokio::test]
 async fn an_out_of_range_id_is_rejected_rather_than_truncated() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("POST"))
         .and(path(format!("{V3}/groups/default/artifacts")))
         .respond_with(json(serde_json::json!({
@@ -400,7 +414,7 @@ async fn an_out_of_range_id_is_rejected_rather_than_truncated() {
 /// not an empty list standing in for "we did not look".
 #[tokio::test]
 async fn delete_subject_reports_the_versions_it_removed() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/versions"
@@ -426,7 +440,7 @@ async fn delete_subject_reports_the_versions_it_removed() {
 
 #[tokio::test]
 async fn delete_version_targets_the_version_route() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("DELETE"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/versions/2"
@@ -446,7 +460,7 @@ async fn delete_version_targets_the_version_route() {
 /// such rather than as a mystery.
 #[tokio::test]
 async fn a_registry_with_version_deletion_disabled_reports_405() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("DELETE"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/versions/2"
@@ -467,7 +481,7 @@ async fn a_registry_with_version_deletion_disabled_reports_405() {
 
 #[tokio::test]
 async fn get_compatibility_reads_the_artifact_rule() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/rules/COMPATIBILITY"
@@ -491,7 +505,7 @@ async fn get_compatibility_reads_the_artifact_rule() {
 /// keeps that under `/admin/rules`.
 #[tokio::test]
 async fn an_empty_subject_addresses_the_global_rule() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("GET"))
         .and(path(format!("{V3}/admin/rules/COMPATIBILITY")))
         .respond_with(json(
@@ -514,7 +528,7 @@ async fn an_empty_subject_addresses_the_global_rule() {
 /// The client must fall through to `POST` rather than surfacing the 404.
 #[tokio::test]
 async fn set_compatibility_creates_the_rule_when_it_does_not_exist_yet() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("PUT"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/rules/COMPATIBILITY"
@@ -543,7 +557,7 @@ async fn set_compatibility_creates_the_rule_when_it_does_not_exist_yet() {
 /// When the rule already exists, `PUT` succeeds and no `POST` is issued.
 #[tokio::test]
 async fn set_compatibility_updates_an_existing_rule_without_creating_it() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("PUT"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/rules/COMPATIBILITY"
@@ -572,7 +586,7 @@ async fn set_compatibility_updates_an_existing_rule_without_creating_it() {
 
 #[tokio::test]
 async fn check_compatibility_posts_to_the_latest_branch() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     Mock::given(method("POST"))
         .and(path(format!(
             "{V3}/groups/default/artifacts/orders-value/versions/branch=latest/compatibility"
@@ -595,7 +609,7 @@ async fn check_compatibility_posts_to_the_latest_branch() {
 /// truncate a registry with more artifacts than one page holds.
 #[tokio::test]
 async fn get_subjects_follows_every_page() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     let full: Vec<serde_json::Value> = (0..500)
         .map(|i| serde_json::json!({ "artifactId": format!("a{i}"), "groupId": "default" }))
         .collect();
@@ -630,7 +644,7 @@ async fn get_subjects_follows_every_page() {
 /// traversal in either component has to be rejected at the boundary.
 #[tokio::test]
 async fn traversal_in_either_subject_component_is_rejected() {
-    let server = MockServer::start().await;
+    let server = start_server().await;
     let client = client(&server);
     for bad in ["../admin", "g/../../admin", "../a", "g/.."] {
         let err = client
@@ -638,5 +652,118 @@ async fn traversal_in_either_subject_component_is_rejected() {
             .await
             .expect_err("{bad} must be rejected");
         assert!(err.is_config_error(), "{bad}: {err}");
+    }
+}
+
+// ── References ────────────────────────────────────────────────────────────
+
+async fn mount(server: &MockServer, route: &str, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("{V3}{route}")))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+/// `GET /ids/{kind}/{id}/references`, whichever way the schema was addressed.
+#[tokio::test]
+async fn a_fetched_schema_lists_its_references() {
+    let server = start_server().await;
+    let stored = serde_json::json!([
+        { "groupId": "shop", "artifactId": "address", "version": "3", "name": "shop.Address" },
+        { "groupId": null, "artifactId": "money", "version": "1", "name": "Money" },
+    ]);
+    mount(
+        &server,
+        "/groups/default/artifacts/orders/versions/branch=latest",
+        json(serde_json::json!({ "globalId": 70, "contentId": 7, "version": "1", "artifactType": "AVRO" })),
+    )
+    .await;
+    mount(
+        &server,
+        "/search/versions",
+        json(serde_json::json!({
+            "count": 1,
+            "versions": [{ "globalId": 70, "contentId": 7, "artifactType": "AVRO" }],
+        })),
+    )
+    .await;
+    for route in ["/ids/globalIds/70", "/ids/contentIds/7"] {
+        mount(
+            &server,
+            route,
+            ResponseTemplate::new(200).set_body_string(AVRO),
+        )
+        .await;
+        mount(
+            &server,
+            &format!("{route}/references"),
+            json(stored.clone()),
+        )
+        .await;
+    }
+
+    let expected = [
+        SchemaReference::new("shop.Address", "shop/address", 3),
+        SchemaReference::new("Money", "default/money", 1),
+    ];
+    let by_subject = client(&server).get_latest_schema("orders").await.unwrap();
+    assert_eq!(by_subject.references, expected);
+    let by_content = client(&server).get_schema_by_id(7u32.into()).await.unwrap();
+    assert_eq!(by_content.references, expected);
+    let by_global = global_id_client(&server)
+        .get_schema_by_id(70u32.into())
+        .await
+        .unwrap();
+    assert_eq!(by_global.references, expected);
+}
+
+/// Apicurio's content search cannot see versions with references, so the
+/// lookup compares text and references itself.
+#[tokio::test]
+async fn a_lookup_with_references_compares_text_and_references() {
+    let version = |global: i64| {
+        serde_json::json!({ "globalId": global, "contentId": global + 100,
+            "version": global.to_string(), "artifactType": "AVRO" })
+    };
+    let reference = |v: &str| serde_json::json!([{ "groupId": "default", "artifactId": "address", "version": v, "name": "Address" }]);
+    let wanted = [SchemaReference::new("Address", "address", 1)];
+    for (total, stored_version, found) in [(2, "1", true), (2, "2", false), (99, "2", false)] {
+        let server = start_server().await;
+        mount(
+            &server,
+            "/search/versions",
+            json(serde_json::json!({ "count": total, "versions": [version(2), version(1)] })),
+        )
+        .await;
+        mount(
+            &server,
+            "/ids/globalIds/2",
+            ResponseTemplate::new(200).set_body_string("{}"),
+        )
+        .await;
+        mount(
+            &server,
+            "/ids/globalIds/1",
+            ResponseTemplate::new(200).set_body_string(AVRO),
+        )
+        .await;
+        mount(
+            &server,
+            "/ids/globalIds/1/references",
+            json(reference(stored_version)),
+        )
+        .await;
+
+        let result = client(&server)
+            .lookup_schema("orders", AVRO, SchemaType::Avro, &wanted)
+            .await;
+        match (found, total) {
+            (true, _) => assert_eq!(result.unwrap().unwrap().id, Some(SchemaId::new(101))),
+            // Every version was compared: it really is not registered.
+            (false, 2) => assert!(result.unwrap().is_none()),
+            // Older versions were not compared, so "no" would be a guess.
+            _ => assert!(result.unwrap_err().is_not_supported()),
+        }
     }
 }

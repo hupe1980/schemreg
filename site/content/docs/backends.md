@@ -1,7 +1,7 @@
 +++
 title = "Kafka schema registries for Rust"
 description = "Compare Confluent, Apicurio, Karapace, Redpanda and AWS Glue. Find the Rust client, wire format and read-only lookup method for each registry."
-weight = 7
+weight = 8
 +++
 
 | Registry | Wire format | Status |
@@ -19,9 +19,8 @@ exact lookup, ID and version reads, latest and missing subjects. Only Confluent
 returned a GUID in these runs. Run `just registry-matrix` to repeat the checks.
 
 Apicurio was tested with native content IDs, native global IDs and
-`/apis/ccompat/v7`. Registering the same Avro text under a second artifact reused the content ID and allocated a distinct global ID. These checks exercise registry operations. Test the actual
-serializer layout separately when interoperating with a different Kafka client.
-External JSON references and compatibility rules vary by deployment.
+`/apis/ccompat/v7`. References, data contracts and compatibility rules were not part
+of these runs.
 
 Both REST clients share one TLS stack — rustls on aws-lc-rs, the OS trust
 store, `add_root_certificate` / `trust_only_root_certificates` /
@@ -61,7 +60,9 @@ Registry v3 content responses carry no identity headers, so
 metadata, then that exact version's content by its global ID. The ID and text
 always belong to the same version, even while another producer registers.
 A by-ID lookup in contentId mode is also two requests (a version search for the
-artifact type, then the content); both are cached after the first.
+artifact type, then the content). Each adds a parallel request for the
+[references](#schema-references-on-apicurio). `CachedSchemaRegistry` caches the
+by-ID result.
 
 An Apicurio ID is an `int64`; the Confluent wire format carries a `u32`.
 A registry that has outgrown 4 billion versions cannot be framed at all, and the
@@ -70,11 +71,12 @@ different schema.
 
 ### Schema references on Apicurio
 
-Apicurio stores a referencing schema exactly as written and exposes its
-references on a **separate route**, so `Schema::references` comes back empty on
-this backend and there is nothing for `AvroSchemaDecoder` to resolve against.
+Apicurio keeps a schema's references on a separate route. The client requests
+them together with the content, so `Schema::references` is filled and every
+decoder resolves references as it does on Confluent. The cost is one extra
+request per uncached schema.
 
-The fix is server-side, and it is one builder call:
+Alternatively, let the server inline the referenced content:
 
 ```rust,ignore
 let registry = ApicurioSchemaRegistry::builder()
@@ -83,22 +85,16 @@ let registry = ApicurioSchemaRegistry::builder()
     .build()?;
 ```
 
-Apicurio then inlines the referenced content into what it returns, so the schema
-is self-contained — at no extra round-trip, and on both `get_schema_by_id` and
-the subject-addressed lookups.
-
-It is **off by default** because it changes the bytes you get back. The returned
-text is no longer the text that was registered, which makes it the wrong input
-for re-registering a schema elsewhere or for computing a fingerprint. Turn it on
-for consumers; leave it off for tooling that copies schemas between registries.
-(The other option remains the ccompat endpoint with `ConfluentSchemaRegistry`,
-which returns references inline as a list.)
+This saves the extra request, but the returned text is no longer the text that
+was registered. Leave it off for tooling that copies schemas between registries
+or computes fingerprints. Turn it on if your references name versions that are
+not numbers, which this client cannot address one by one.
 
 ### Apicurio-specific behaviour
 
 | Operation | Behaviour |
 |---|---|
-| `lookup_schema` | `POST /search/versions`, scoped to the group + artifact, **not** canonicalised. Apicurio's content search does not match versions carrying references ([apicurio-registry#6142]); for those, `register_schema` with its idempotent `FIND_OR_CREATE_VERSION` is the reliable route |
+| `lookup_schema` | `POST /search/versions`, scoped to the group + artifact, **not** canonicalised. Apicurio's content search does not match versions carrying references ([apicurio-registry#6142]), so for those the client compares text and references with the newest 20 versions. No match while older versions exist is `NotSupported`, not "not registered" |
 | `delete_subject` | Always permanent — Apicurio has no soft-delete stage, so the `permanent` flag is ignored. The version list is read before the delete rather than fabricated afterwards |
 | `delete_version` | Disabled by default server-side; without `apicurio.rest.deletion.artifact-version.enabled=true` the registry answers `405` |
 | `get_compatibility` / `set_compatibility` | An empty subject addresses `/admin/rules/COMPATIBILITY`, matching the Confluent client's "empty subject = global default". `set_compatibility` `PUT`s and falls back to `POST` when the rule has never been configured, which is the common case for a fresh artifact |
@@ -148,6 +144,5 @@ versions. The cache stores reads by UUID. Definition lookups go to Glue.
 `register_schema` can add versions after a confirmed miss, even with
 `auto_register(false)`. The flag controls creation of missing schemas.
 
-See the [AWS lookup](https://docs.aws.amazon.com/glue/latest/webapi/API_GetSchemaByDefinition.html)
-and [registration](https://docs.aws.amazon.com/glue/latest/webapi/API_RegisterSchemaVersion.html)
-contracts reviewed on 2026-12-16.
+AWS reference: [`GetSchemaByDefinition`](https://docs.aws.amazon.com/glue/latest/webapi/API_GetSchemaByDefinition.html),
+[`RegisterSchemaVersion`](https://docs.aws.amazon.com/glue/latest/webapi/API_RegisterSchemaVersion.html).

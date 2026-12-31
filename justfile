@@ -19,7 +19,7 @@ msrv := "1.94.1"
 
 # Each feature on its own, and none: a `cfg`-gated item that only compiles
 # with every feature on is a real bug for anyone who enables one backend.
-features := "'' confluent apicurio glue avro json protobuf testing"
+features := "'' confluent apicurio glue avro json protobuf protobuf-dynamic testing cel cel,avro cel,json cel,protobuf"
 
 default:
     @just --list
@@ -64,32 +64,43 @@ doc:
     RUSTDOCFLAGS="-D warnings --cfg docsrs" cargo +nightly doc --all-features --no-deps
 
 # Every example in examples/ is executed, not just compiled — they all run
-# against in-memory stubs, and a compiling-but-broken example is still broken
+# offline, and a compiling-but-broken example is still broken
 # documentation. No list to keep in sync: a new file is picked up.
 examples:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --examples --no-default-features
-    cargo run -q --locked --features avro --example first_record
+    cargo run -q --locked --features avro,testing --example first_record
     for file in examples/*.rs; do
       name="$(basename "$file" .rs)"
       echo "── example $name"
       cargo run -q --all-features --example "$name"
     done
-    # A nested package: krafka needs a newer toolchain than the crate's MSRV.
-    echo "── example krafka"
-    cargo run -q --manifest-path examples/krafka/Cargo.toml --target-dir target
+    # Nested packages: krafka needs a newer toolchain than the crate's MSRV,
+    # rdkafka builds librdkafka from C.
+    for name in krafka rdkafka; do
+      echo "── example $name"
+      cargo run -q --locked --manifest-path "examples/$name/Cargo.toml" --target-dir target
+    done
 
 # Full Criterion benchmark run.
 bench:
     cargo bench --locked --bench wire
-    cargo bench --locked --features avro,json,protobuf --bench codecs
+    cargo bench --locked --all-features --bench codecs
 
 # Builds the site and resolves internal links. External links need the network:
 # run `just site-check-external` by hand.
 site-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
     zola --root site build
     zola --root site check --skip-external-links
+    # llms.txt is written by hand: every indexed guide must be in it.
+    for page in site/content/docs/[!_]*.md; do
+      grep -q '^legacy = true' "$page" && continue
+      grep -q "/docs/$(basename "$page" .md)/)" site/static/llms.txt \
+        || { echo "✗ $page is missing from site/static/llms.txt"; exit 1; }
+    done
 
 site-check-external:
     zola --root site check

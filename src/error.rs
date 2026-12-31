@@ -87,6 +87,7 @@ pub mod error_code {
 
 /// What a synchronous codec call needs before it can be retried.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum CacheMiss {
     /// Writer key from the selected header or payload prefix.
     #[error(
@@ -291,17 +292,36 @@ pub enum SchemaRegError {
     #[error("not cached: {0}")]
     NotCached(CacheMiss),
 
-    /// The schema carries data-contract rules that apply to this operation,
-    /// and this crate does not execute rules — see [`crate::contract`].
-    /// Permanent: retrying cannot help. Set
+    /// The schema carries data-contract rules that apply to this operation and
+    /// that this build cannot run — see [`crate::contract`]. No record was
+    /// written or returned. Permanent: retrying cannot help. Set
     /// [`RulePolicy::Ignore`](crate::RulePolicy::Ignore) only where the rules
     /// are enforced elsewhere.
     #[error("data-contract rules refused{}: {rules}", subject.as_deref().map(|s| format!(" for subject '{s}'")).unwrap_or_default())]
     RuleRefused {
         /// The subject, when known.
         subject: Option<String>,
-        /// The applicable rules: name, type, kind and mode of each.
+        /// The refused rules: name, type, kind, mode and the reason for each.
         rules: String,
+    },
+
+    /// The record breaks a data-contract condition, so it was not written, or
+    /// not returned. Permanent for this record; others may pass.
+    ///
+    /// `action` is the rule's `onFailure`, `ERROR` or `DLQ`. Nothing was sent
+    /// to a dead-letter topic: that takes a producer, which is yours.
+    ///
+    /// The message carries neither the expression nor any value of the record.
+    #[error("data-contract rule '{}' violated{}: {reason}", rule.escape_debug(), subject.as_deref().map(|s| format!(" for subject '{s}'")).unwrap_or_default())]
+    RuleViolated {
+        /// The subject, when known.
+        subject: Option<String>,
+        /// The rule's name.
+        rule: String,
+        /// The rule's failure action: `ERROR` or `DLQ`.
+        action: String,
+        /// Whether the condition was false or could not be evaluated.
+        reason: &'static str,
     },
 }
 
@@ -323,10 +343,17 @@ impl SchemaRegError {
         }
     }
 
-    /// Whether a schema's data-contract rules stopped the operation.
+    /// Whether the schema carries data-contract rules this build cannot run.
     #[must_use]
     pub fn is_rule_refused(&self) -> bool {
         matches!(self, Self::RuleRefused { .. })
+    }
+
+    /// Whether the record breaks a data-contract condition: a bad record, to
+    /// be set aside, rather than a bad setup.
+    #[must_use]
+    pub fn is_rule_violated(&self) -> bool {
+        matches!(self, Self::RuleViolated { .. })
     }
 
     /// One error that stands for a batch of per-ID failures, so the predicates
@@ -431,7 +458,7 @@ impl SchemaRegError {
     }
 
     /// The writer schema a decoder's `try_` method needed was never fetched.
-    #[cfg(any(feature = "avro", feature = "json"))]
+    #[cfg(any(feature = "avro", feature = "json", feature = "protobuf"))]
     #[cold]
     pub(crate) fn schema_not_cached(key: SchemaKey) -> Self {
         Self::NotCached(CacheMiss::Schema(key))

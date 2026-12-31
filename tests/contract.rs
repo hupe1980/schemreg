@@ -540,7 +540,7 @@ fn documented_defaults_are_pinned() {
     assert_eq!(SchemaResolution::default(), SchemaResolution::AutoRegister);
     assert_eq!(Framing::default(), Framing::SchemaId);
     assert_eq!(SchemaIdPlacement::default(), SchemaIdPlacement::Prefix);
-    assert_eq!(RulePolicy::default(), RulePolicy::Refuse);
+    assert_eq!(RulePolicy::default(), RulePolicy::Enforce);
     assert_eq!(EncodeTarget::default(), EncodeTarget::Value);
     assert_eq!(DEFAULT_CACHE_CAPACITY, 1_000);
     assert!(SchemaResolution::AutoRegister.writes_to_registry());

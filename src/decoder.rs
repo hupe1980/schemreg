@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::contract::{Direction, Records};
 use crate::error::{Result, SchemaRegError};
 use crate::traits::DynSchemaRegistryClient;
 use crate::types::{Schema, SchemaType};
@@ -131,6 +132,7 @@ pub struct DecodedMessage {
 pub struct WireFormatDecoder {
     confluent: Option<Arc<dyn DynSchemaRegistryClient>>,
     glue: Option<Arc<dyn DynGlueSchemaRegistryClient>>,
+    rules: crate::RulePolicy,
 }
 
 impl WireFormatDecoder {
@@ -145,7 +147,20 @@ impl WireFormatDecoder {
         Self {
             confluent: None,
             glue: None,
+            rules: crate::RulePolicy::Enforce,
         }
+    }
+
+    /// What to do with a record whose schema carries data-contract rules that
+    /// apply on read (default: [`RulePolicy::Enforce`](crate::RulePolicy)).
+    ///
+    /// Choose [`Ignore`](crate::RulePolicy::Ignore) to run the rules yourself:
+    /// the returned [`SchemaMetadata`] carries them. This decoder keeps no
+    /// state per schema, so unlike the codecs it logs no warning.
+    #[must_use]
+    pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
+        self.rules = policy;
+        self
     }
 
     /// Convenience constructor: create a decoder backed by a single Confluent registry.
@@ -275,6 +290,11 @@ impl WireFormatDecoder {
         };
         let located = locate(record)?;
         let schema = client.get_schema_by_key(located.key).await?;
+        if self.rules == crate::RulePolicy::Enforce {
+            self.rules
+                .prepare(&schema, None, Direction::Read, Records::Opaque)
+                .await?;
+        }
         let schema_type = schema.schema_type;
         let unframed = located.finish(schema_type == SchemaType::Protobuf)?;
         Ok(DecodedMessage {

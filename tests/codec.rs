@@ -387,9 +387,13 @@ mod json_codec {
     }
 
     #[tokio::test]
-    async fn non_validating_decoder_never_touches_the_registry() {
+    async fn a_decoder_without_validation_or_rules_never_touches_the_registry() {
         let reg = Arc::new(MockRegistry::new((1..=3).map(schema_entry)));
-        let dec = JsonSchemaDecoder::new(Arc::clone(&reg));
+        let dec = JsonSchemaDecoder::builder()
+            .registry(Arc::clone(&reg))
+            .rule_policy(schemreg::RulePolicy::Ignore)
+            .build()
+            .unwrap();
 
         for id in 1u32..=3 {
             let framed = schemreg::encode_wire_format(id, br#"{"id":1}"#);
@@ -398,7 +402,7 @@ mod json_codec {
         assert_eq!(
             reg.calls(),
             0,
-            "with validation off, decoding must not compile or fetch a schema"
+            "nothing about the schema matters to this decoder"
         );
         assert_eq!(dec.cache_len(), 0);
     }

@@ -4,7 +4,7 @@ use libfuzzer_sys::Corpus;
 use schemreg::*;
 
 #[cfg(feature = "codecs")]
-#[path = "../../examples/support/mod.rs"]
+#[path = "../../tests/support/mod.rs"]
 mod support;
 
 #[cfg(feature = "codecs")]
@@ -34,11 +34,19 @@ fn codecs(bytes: &[u8]) {
         d
     });
     static PROTO: LazyLock<ProtobufSchemaDecoder<Registry>> =
-        LazyLock::new(|| ProtobufSchemaDecoder::new(Registry::new(SchemaType::Protobuf, "")));
+        LazyLock::new(|| {
+            let d = ProtobufSchemaDecoder::new(Registry::new(SchemaType::Protobuf, ""));
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(d.prepare(SchemaId::new(42)))
+                .unwrap();
+            d
+        });
     let payload = encode_wire_format(42u32, bytes);
     let _ = AVRO.try_decode_value(payload.clone());
     let _ = JSON.try_decode::<serde_json::Value>(payload.clone());
-    let _ = PROTO.decode::<String>(payload);
+    let _ = PROTO.try_decode::<String>(payload);
     let header = encode_schema_id_header(42u32, None);
     // The fuzzed header comes last, so it is the one decoders honour.
     let headers: Vec<(String, Vec<u8>)> = vec![
@@ -48,7 +56,7 @@ fn codecs(bytes: &[u8]) {
     let record = WireRecord::from_headers(EncodeTarget::Value, bytes.to_vec(), &headers);
     let _ = AVRO.try_decode_value(record.clone());
     let _ = JSON.try_decode::<serde_json::Value>(record.clone());
-    let _ = PROTO.decode::<String>(record);
+    let _ = PROTO.try_decode::<String>(record);
 }
 
 #[cfg(not(test))]

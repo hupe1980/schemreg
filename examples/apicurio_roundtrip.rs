@@ -1,102 +1,18 @@
 //! Example: Apicurio Registry native v3 roundtrip.
 //!
 //! This example demonstrates encoding and decoding a simple JSON object using
-//! an in-memory mock registry that mimics the Apicurio v3 `SchemaRegistryClient`
-//! interface.
+//! `InMemoryRegistry`, which implements the same `SchemaRegistryClient` trait as
+//! the Apicurio client.
 //!
 //! Run with:
 //! ```shell
-//! cargo run --example apicurio_roundtrip --features apicurio
+//! cargo run --example apicurio_roundtrip --features apicurio,testing
 //! ```
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
 use schemreg::apicurio::ApicurioSchemaRegistry;
-use schemreg::error::{Result, SchemaRegError};
+use schemreg::testing::InMemoryRegistry;
 use schemreg::wire::{decode_wire_format, encode_wire_format};
-use schemreg::{
-    ArtifactId, Schema, SchemaId, SchemaReference, SchemaRegistryClient, SchemaType, SchemaVersion,
-};
-
-// ── In-memory mock registry for the example ──────────────────────────────────
-
-struct MockInner {
-    next_id: u32,
-    schemas: HashMap<SchemaId, Schema>,
-    subjects: HashMap<String, SchemaId>,
-}
-
-#[derive(Clone)]
-struct MockRegistry {
-    inner: Arc<Mutex<MockInner>>,
-}
-
-impl MockRegistry {
-    fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MockInner {
-                next_id: 0,
-                schemas: HashMap::new(),
-                subjects: HashMap::new(),
-            })),
-        }
-    }
-}
-
-impl SchemaRegistryClient for MockRegistry {
-    async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .schemas
-            .get(&id)
-            .cloned()
-            .map(Arc::new)
-            .ok_or_else(|| SchemaRegError::api(40403, format!("schema {id} not found")))
-    }
-
-    async fn get_latest_schema(&self, subject: &str) -> Result<Arc<Schema>> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .subjects
-            .get(subject)
-            .and_then(|id| inner.schemas.get(id))
-            .cloned()
-            .map(Arc::new)
-            .ok_or_else(|| SchemaRegError::api(40401, format!("subject {subject} not found")))
-    }
-
-    async fn get_schema_by_version(
-        &self,
-        subject: &str,
-        _version: SchemaVersion,
-    ) -> Result<Arc<Schema>> {
-        // Simplified: just return latest
-        self.get_latest_schema(subject).await
-    }
-
-    async fn register_schema(
-        &self,
-        subject: &str,
-        schema: &str,
-        schema_type: SchemaType,
-        _references: &[SchemaReference],
-    ) -> Result<SchemaId> {
-        let mut inner = self.inner.lock().unwrap();
-
-        // Idempotent: if subject already registered, return existing ID.
-        if let Some(&existing_id) = inner.subjects.get(subject) {
-            return Ok(existing_id);
-        }
-
-        inner.next_id += 1;
-        let id = SchemaId::from(inner.next_id);
-        let s = Schema::new(id, schema_type, schema).with_subject(subject, 1i32);
-        inner.schemas.insert(id, s);
-        inner.subjects.insert(subject.to_string(), id);
-        Ok(id)
-    }
-}
+use schemreg::{ArtifactId, SchemaRegistryClient, SchemaType};
 
 // ── Domain types ──────────────────────────────────────────────────────────────
 
@@ -154,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("\n=== Encode / decode roundtrip (mock registry) ===");
 
-    let mock = MockRegistry::new();
+    let mock = InMemoryRegistry::new();
 
     // Register the JSON Schema for the Order type.
     let json_schema = r#"{

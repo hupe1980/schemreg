@@ -1,7 +1,7 @@
 +++
 title = "Schema registry authentication and TLS"
 description = "Configure bearer token refresh, private CAs and mutual TLS for Confluent and Apicurio in Rust. Check credential handling and input limits."
-weight = 9
+weight = 10
 +++
 
 Use HTTPS and grant the producer only the permissions it needs.
@@ -73,7 +73,9 @@ this needs a direct `reqwest` dependency.
 | Decompression bomb | Glue ZLIB output capped at 128 MiB **during** decompression |
 | Protobuf index explosion | Count capped at 512 before any `Vec::with_capacity` sized from input |
 | Varint overflow | Shift-width guard; out-of-domain and negative values rejected |
-| Schema-reference chain | Avro **and** JSON Schema dependency closures capped at 32 levels deep and 256 schemas; a visited set makes a reference **cycle** terminate instead of recursing |
+| Schema-reference chain | Avro, JSON Schema **and** Protobuf dependency closures capped at 32 levels deep and 256 schemas; a visited set makes a reference **cycle** terminate instead of recursing |
+| Hostile `.proto` source | `DynamicProtobufDecoder` compiles in memory with a message-nesting limit; an import is never read from disk or the network |
+| Hostile CEL rule | 64 KiB of expressions per rule set, 24 nesting levels, 1 MiB per compiled regular expression (linear-time matching), 100 000 loop steps per record; compiled on its own thread |
 | Unbounded cache growth | Every cache is bounded (default 1 000 entries) with FIFO eviction |
 | Oversized subject | 512 bytes |
 | Retry amplification | Bounded attempts, capped delay, `Retry-After` honoured, **jittered** back-off |
@@ -139,4 +141,7 @@ codec calls do no I/O and cannot trigger refresh.
 
 ## Reporting
 
-Report suspected vulnerabilities privately through GitHub security advisories.
+Report suspected vulnerabilities privately through a
+[GitHub security advisory](https://github.com/hupe1980/schemreg/security/advisories/new).
+The [security policy](https://github.com/hupe1980/schemreg/blob/main/SECURITY.md)
+states the supported versions and the scope.

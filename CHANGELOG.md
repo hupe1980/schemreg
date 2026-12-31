@@ -8,6 +8,68 @@ one is listed under a `Breaking` heading with the migration it requires.
 
 ---
 
+## [0.13.0] — 2027-01-01
+
+Runs CEL conditions, and closes the gaps between codecs: every decoder checks
+read rules, every latest-version producer refreshes. See the
+[migration guide](https://hupe1980.github.io/schemreg/docs/migrating-0-13/).
+
+### Breaking
+
+- `ProtobufSchemaDecoder::decode` is async. It fetches each writer schema once to
+  check its type and rules. `try_decode` is the synchronous form.
+- `ProtobufSchemaDecoder`, `JsonSchemaDecoder` without validation and
+  `WireFormatDecoder` refuse schemas with applicable read rules. They passed them
+  through before. `.rule_policy(RulePolicy::Ignore)` restores that, and with it
+  the Protobuf and non-validating JSON decoders make no registry call.
+- `RulePolicy::Refuse` is now `RulePolicy::Enforce`: run what this build can run,
+  refuse the rest.
+- `UseLatestVersion` and `UseLatestWithMetadata` look the version up again after
+  `DEFAULT_LATEST_TTL` (one minute). A retryable failure keeps the version in use.
+- `ApicurioSchemaRegistry` returns schemas with their `references`, at one extra
+  request per schema.
+- `ApicurioSchemaRegistry::lookup_schema` with references compares the newest 20
+  versions and reports `NotSupported` when older ones exist and none matched.
+- `CacheMiss` is `#[non_exhaustive]`; a `match` on it needs a wildcard arm.
+
+### Added
+
+- `cel` feature: the Avro, JSON and Protobuf codecs run CEL conditions from data
+  contracts, with guards and `onFailure`. A record that breaks one fails with
+  `SchemaRegError::RuleViolated` / `is_rule_violated()`.
+- `RuleSet::encoding_rules` and `RuleSet::enable_at`.
+- `protobuf-dynamic` feature: `DynamicProtobufDecoder` decodes into
+  `DynamicMessage` from the registered source, with transitive imports. Its
+  `message_descriptor` supplies the type for encoding one.
+- `.latest_ttl(duration)` on every encoder builder.
+- `.urls([...])` on both REST builders, and comma-separated lists in the URL
+  environment variables: requests fail over on transport errors and 5xx.
+- `.rule_policy` on `WireFormatDecoder` and the Protobuf decoder builder;
+  `try_decode`, `prepare`, `stats`, `cache_len` and `clear_cache` on the Protobuf
+  decoder.
+- An rdkafka example, a guide for moving from `schema_registry_converter`, and
+  `SECURITY.md`.
+
+### Changed
+
+- Every builder is `#[must_use]`.
+- The krafka example uses krafka 0.44, whose `Headers` is no longer a `Vec`.
+- The examples use `InMemoryRegistry` instead of hand-written stubs, and
+  `data_contract_rules` is new.
+
+### Security
+
+- 0.12.0 dropped encoding rules (`encodingRules`), such as whole-payload
+  encryption, when it read a schema, so records were written without them and
+  without an error. They are now refused like any other rule this crate cannot
+  run. Upgrade if your subjects carry such rules.
+
+### Fixed
+
+- A rule set with `enableAt` of `GATEWAY` or `NONE` is skipped rather than refused.
+- Apicurio schemas with references could not be decoded without
+  `dereference_references(true)`, and looking one up reported it as missing.
+
 ## [0.12.0] — 2026-12-16
 
 A hard cut: every codec has one shape, and encoders keep the record's schema-ID

@@ -30,7 +30,7 @@ root = pathlib.Path.cwd()
 with tempfile.TemporaryDirectory() as work:
     package = pathlib.Path(work)
     (package / "src").mkdir()
-    (package / "src/lib.rs").write_text((root / "examples/support/mod.rs").read_text())
+    (package / "src/lib.rs").write_text((root / "tests/support/mod.rs").read_text())
     manifest = package / "Cargo.toml"
     manifest.write_text(f"""[package]
 name = "standalone-registry"

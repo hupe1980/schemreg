@@ -1,7 +1,7 @@
 +++
 title = "Test Kafka schema compatibility"
 description = "Verify Kafka wire bytes with Confluent Python and AWS Glue Java fixtures, then check registry operations against disposable Docker services."
-weight = 11
+weight = 14
 +++
 
 This page covers how schemreg itself is verified. To test **your own**

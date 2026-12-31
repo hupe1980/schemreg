@@ -11,7 +11,7 @@ Confluent semantics, so your encoders and decoders run unchanged in a plain
 
 ```toml
 [dev-dependencies]
-schemreg = { version = "0.12", features = ["avro", "testing"] }
+schemreg = { version = "0.13", features = ["avro", "testing"] }
 ```
 
 [`InMemoryRegistry`]: https://docs.rs/schemreg/latest/schemreg/testing/struct.InMemoryRegistry.html

@@ -2,10 +2,8 @@
 //! the schema-ID header its own placement implies — none for a prefix, one
 //! fresh one for header placement — and touches nothing else.
 //!
-//! Before 0.12 a pipeline that re-produced a header-framed record with prefix
-//! framing and forwarded the inbound headers shipped a stale
-//! `__value_schema_id`; header-first consumers then decoded the new payload
-//! under the upstream schema, sometimes without an error.
+//! A forwarded, stale `__value_schema_id` makes header-first consumers decode the
+//! new payload under the upstream schema, sometimes without an error.
 #![cfg(all(
     feature = "confluent",
     feature = "avro",
@@ -208,6 +206,7 @@ async fn assert_decodes(
         Codec::Protobuf => {
             let value: Timestamp = ProtobufSchemaDecoder::new(registry.clone())
                 .decode(record)
+                .await
                 .unwrap();
             assert_eq!(value, timestamp());
         }

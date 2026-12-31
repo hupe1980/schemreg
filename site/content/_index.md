@@ -13,7 +13,7 @@ facts = [
 
 stats = [
   { label = "Crypto providers", value = "1" },
-  { label = "Unsafe blocks", value = "0" },
+  { label = "Registries tested in Docker", value = "4" },
   { label = "Glue header", value = "18 B" },
   { label = "Warm codec I/O", value = "0" },
 ]
@@ -71,14 +71,14 @@ features = [
   { title = "Renewable credentials", body = "Concurrent requests share one token refresh. If renewal fails, the client can reuse a valid token until it expires." },
   { title = "Observable caches", body = "Concurrent misses share one fetch. Cache statistics report hits, misses and evictions; tracing spans cover every fill and registry request." },
   { title = "Protobuf message indexes", body = "Derive the message path from a compiled descriptor and check it on decode." },
-  { title = "Data contracts", body = "Rules attached to a schema are refused rather than silently skipped. Pin the writer by metadata, such as a major version." },
+  { title = "Data contracts", body = "With the cel feature, CEL conditions attached to a schema run on every record. Rules that cannot run are refused, never silently skipped." },
   { title = "In-memory registry", body = "The testing feature ships a Confluent-semantics registry with failure injection and call counters for your own tests." },
 ]
 
 producer_points = [
   "`AutoRegister` is the default and can create schema versions.",
   "Call `prepare` at startup to catch missing registrations before sending.",
-  "`UseLatestVersion` selects the writer when the cache fills. Validated JSON must satisfy both schemas.",
+  "`UseLatestVersion` follows new versions within a minute, without a restart.",
 ]
 
 producer_code = '''

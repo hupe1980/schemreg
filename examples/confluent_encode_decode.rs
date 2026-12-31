@@ -7,114 +7,51 @@
 //! 3. Building a [`ConfluentSchemaEncoder`] to frame producer payloads
 //! 4. Building a [`WireFormatDecoder`] to strip the frame on the consumer side
 //! 5. Performing a full encode → decode round-trip **without a live registry**
-//!    using an in-memory stub registry
+//!    using `InMemoryRegistry`
 //!
 //! # Running
 //!
 //! ```text
-//! cargo run --example confluent_encode_decode --features confluent
+//! cargo run --example confluent_encode_decode --features confluent,testing
 //! ```
 //!
 //! To point at a real Confluent-compatible registry:
 //!
 //! ```text
 //! SCHEMA_REGISTRY_URL=http://localhost:8081 \
-//! cargo run --example confluent_encode_decode --features confluent
+//! cargo run --example confluent_encode_decode --features confluent,testing
 //! ```
 
-#[cfg(not(feature = "confluent"))]
+#[cfg(not(all(feature = "confluent", feature = "testing")))]
 fn main() {
     eprintln!(
-        "This example requires the `confluent` Cargo feature.\n\
-         Run with:  cargo run --example confluent_encode_decode --features confluent"
+        "This example requires the `confluent` and `testing` Cargo features.\n\
+         Run with:  cargo run --example confluent_encode_decode --features confluent,testing"
     );
 }
 
-#[cfg(feature = "confluent")]
+#[cfg(all(feature = "confluent", feature = "testing"))]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use bytes::Bytes;
     use schemreg::{
-        CachedSchemaRegistry, EncodeTarget, Schema, SchemaId, SchemaReference,
-        SchemaRegistryClient, SchemaType, SubjectNameStrategy, confluent::ConfluentSchemaEncoder,
-        decoder::WireFormatDecoder, error::SchemaRegError,
+        CachedSchemaRegistry, EncodeTarget, SchemaType, SubjectNameStrategy,
+        confluent::ConfluentSchemaEncoder, decoder::WireFormatDecoder, testing::InMemoryRegistry,
     };
 
     init_tracing();
 
-    // ── 1. In-memory stub registry ────────────────────────────────────────
+    // ── 1. Registry, wrapped with a shared cache ──────────────────────────
     //
-    // Replace `StubRegistry` with:
+    // Replace `InMemoryRegistry` with:
     //   ConfluentSchemaRegistry::new(url)?
     //   ConfluentSchemaRegistry::builder().url(url).basic_auth(u, p).build()?
 
-    #[derive(Default)]
-    struct StubRegistry {
-        next_id: std::sync::atomic::AtomicU32,
-        by_id: parking_lot::RwLock<HashMap<SchemaId, Schema>>,
-        by_subject: parking_lot::RwLock<HashMap<String, SchemaId>>,
-    }
+    let cached = Arc::new(CachedSchemaRegistry::new(InMemoryRegistry::new()));
 
-    impl SchemaRegistryClient for StubRegistry {
-        async fn get_schema_by_id(&self, id: SchemaId) -> schemreg::error::Result<Arc<Schema>> {
-            self.by_id
-                .read()
-                .get(&id)
-                .map(|s| Arc::new(s.clone()))
-                .ok_or_else(|| SchemaRegError::invalid_state(format!("schema {id} not found")))
-        }
-
-        async fn get_latest_schema(&self, subject: &str) -> schemreg::error::Result<Arc<Schema>> {
-            let id = self
-                .by_subject
-                .read()
-                .get(subject)
-                .copied()
-                .ok_or_else(|| {
-                    SchemaRegError::invalid_state(format!("subject {subject} not found"))
-                })?;
-            self.get_schema_by_id(id).await
-        }
-
-        async fn get_schema_by_version(
-            &self,
-            subject: &str,
-            _version: schemreg::SchemaVersion,
-        ) -> schemreg::error::Result<Arc<Schema>> {
-            self.get_latest_schema(subject).await
-        }
-
-        async fn register_schema(
-            &self,
-            subject: &str,
-            schema: &str,
-            schema_type: SchemaType,
-            _references: &[SchemaReference],
-        ) -> schemreg::error::Result<SchemaId> {
-            if let Some(&id) = self.by_subject.read().get(subject) {
-                return Ok(id);
-            }
-            let raw_id = self
-                .next_id
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1;
-            let id = SchemaId::from(raw_id);
-            let s = Schema::new(id, schema_type, schema).with_subject(subject, 1i32);
-            self.by_id.write().insert(id, s);
-            self.by_subject.write().insert(subject.to_string(), id);
-            println!("  Registered schema -> id={id} subject={subject}");
-            Ok(id)
-        }
-    }
-
-    // ── 2. Wrap with a shared cache ────────────────────────────────────────────────
-
-    let cached = Arc::new(CachedSchemaRegistry::new(StubRegistry::default()));
-
-    // ── 3. Build encoder and decoder ───────────────────
+    // ── 2. Build encoder and decoder ───────────────────
 
     const AVRO_ORDER_SCHEMA: &str = r#"{
         "type": "record",
@@ -159,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         schema_id,
     );
 
-    // ── 6. Decode via WireFormatDecoder ───────────────────────────────────
+    // ── 3. Decode via WireFormatDecoder ───────────────────────────────────
 
     let msg = decoder.decode(framed.clone()).await?;
     println!(
@@ -173,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("Round-trip verified.");
 
-    // ── 7. Second encode reuses cached schema ID ──────────────────────────
+    // ── 4. Second encode reuses cached schema ID ──────────────────────────
 
     let framed2 = encoder
         .encode(raw_payload.clone(), topic, EncodeTarget::Value, ())
@@ -181,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(framed, framed2, "same schema ID must be reused");
     println!("Schema ID cached - no extra registry call.");
 
-    // ── 8. Non-Confluent payload passes through the decoder unchanged ─────
+    // ── 5. Non-Confluent payload passes through the decoder unchanged ─────
 
     let plain = Bytes::from_static(b"plain text, no framing");
     let pass = decoder.decode(plain.clone()).await?;
@@ -193,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(feature = "confluent")]
+#[cfg(all(feature = "confluent", feature = "testing"))]
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(

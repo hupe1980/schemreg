@@ -1,0 +1,29 @@
+# schemreg
+
+> Async Rust schema registry client for Kafka. It encodes and decodes Avro, JSON Schema and Protobuf records with Confluent-compatible registries and Apicurio, and looks up and frames AWS Glue schema versions.
+
+Install with `cargo add schemreg --features confluent,avro`. Every feature is opt-in. The default producer setting, `SchemaResolution::AutoRegister`, writes to the registry; `LookupOnly` never does. schemreg is not a Kafka client: it turns values into bytes and headers.
+
+## Guides
+
+- [Encode your first Kafka record in Rust](https://hupe1980.github.io/schemreg/docs/quickstart/): Install schemreg, frame a Kafka record with its schema ID, and decode it again — with a Confluent Schema Registry, AWS Glue, or no registry at all.
+- [Kafka wire formats and schema IDs](https://hupe1980.github.io/schemreg/docs/wire-formats/): Inspect Confluent ID and GUID prefixes, Kafka headers, Protobuf message indexes and the 18-byte AWS Glue header.
+- [Kafka producer schema resolution](https://hupe1980.github.io/schemreg/docs/producers/): Choose read-only lookup, registration or the latest schema. Send a schema ID or GUID in the Kafka payload or headers.
+- [Avro, JSON Schema and Protobuf codecs for Kafka](https://hupe1980.github.io/schemreg/docs/codecs/): Encode and decode Kafka records in Rust. Resolve Avro references, validate JSON Schema and check Protobuf message types.
+- [Kafka serialization in Rust with krafka and rdkafka](https://hupe1980.github.io/schemreg/docs/kafka-integration/): Encode Kafka records with krafka or rdkafka, decode schema IDs from headers or prefixes, and handle cache misses outside synchronous callbacks.
+- [Kafka data contracts and CEL rules in Rust](https://hupe1980.github.io/schemreg/docs/data-contracts/): Run Confluent data-contract CEL conditions on Avro, JSON and Protobuf records in Rust, and refuse schemas whose rules, such as encryption, cannot run.
+- [Schema registry caching and invalidation](https://hupe1980.github.io/schemreg/docs/caching/): Which Kafka schema lookups are cached? Learn when schemreg fetches a writer, how to prepare a decoder by ID or GUID, and how to invalidate stale entries.
+- [Kafka schema registries for Rust](https://hupe1980.github.io/schemreg/docs/backends/): Compare Confluent, Apicurio, Karapace, Redpanda and AWS Glue. Find the Rust client, wire format and read-only lookup method for each registry.
+- [Schema registry retries and error handling](https://hupe1980.github.io/schemreg/docs/resilience/): Handle timeouts, throttling and credential failures in Rust with RetryPolicy and is_retryable() for Confluent, Apicurio and AWS Glue.
+- [Schema registry authentication and TLS](https://hupe1980.github.io/schemreg/docs/security/): Configure bearer token refresh, private CAs and mutual TLS for Confluent and Apicurio in Rust. Check credential handling and input limits.
+- [Schema registry cache metrics and tracing](https://hupe1980.github.io/schemreg/docs/observability/): Read schemreg's cache hits, misses and evictions with stats(), export them to any metrics library, and trace cache fills and registry requests.
+- [Kafka codec performance and cache sizing](https://hupe1980.github.io/schemreg/docs/performance/): Avoid registry calls during Kafka serialization, size schema caches and measure Rust codec performance with reproducible benchmarks.
+- [Test Kafka producers with an in-memory registry](https://hupe1980.github.io/schemreg/docs/test-registry/): Test Rust Kafka producers and consumers offline with an in-memory schema registry: prove a producer never writes and rehearse registry failures.
+- [Test Kafka schema compatibility](https://hupe1980.github.io/schemreg/docs/testing/): Verify Kafka wire bytes with Confluent Python and AWS Glue Java fixtures, then check registry operations against disposable Docker services.
+- [Migrating from schema_registry_converter](https://hupe1980.github.io/schemreg/docs/migrating-from-schema-registry-converter/): Move a Rust Kafka application from schema_registry_converter 6 to schemreg: settings, subject strategies, Avro, JSON Schema and Protobuf calls side by side.
+
+## Reference
+
+- [Rust API](https://docs.rs/schemreg): public types and methods
+- [Source and examples](https://github.com/hupe1980/schemreg)
+- [Changelog](https://github.com/hupe1980/schemreg/blob/main/CHANGELOG.md): releases and migration guides

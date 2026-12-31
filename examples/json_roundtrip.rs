@@ -1,88 +1,16 @@
-//! End-to-end JSON Schema encode/decode example using an in-memory mock registry.
+//! End-to-end JSON Schema encode/decode example using an in-memory registry.
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example json_roundtrip --features json
+//! cargo run --example json_roundtrip --features json,testing
 //! ```
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
+use schemreg::EncodeTarget;
 use schemreg::json::{JsonSchemaDecoder, JsonSchemaEncoder};
-use schemreg::traits::SchemaRegistryClient;
-use schemreg::types::{Schema, SchemaId, SchemaReference, SchemaType, SchemaVersion};
-use schemreg::{EncodeTarget, Result, SchemaRegError};
-
-// ── In-memory mock registry ───────────────────────────────────────────────
-
-#[derive(Clone)]
-struct MockRegistry {
-    inner: Arc<MockInner>,
-}
-
-struct MockInner {
-    schemas: Mutex<HashMap<SchemaId, Schema>>,
-    next_id: Mutex<u32>,
-}
-
-impl MockRegistry {
-    fn new() -> Self {
-        Self {
-            inner: Arc::new(MockInner {
-                schemas: Mutex::new(HashMap::new()),
-                next_id: Mutex::new(1),
-            }),
-        }
-    }
-}
-
-impl SchemaRegistryClient for MockRegistry {
-    async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-        self.inner
-            .schemas
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|s| Arc::new(s.clone()))
-            .ok_or_else(|| SchemaRegError::api(40403, format!("schema {id} not found")))
-    }
-
-    async fn get_latest_schema(&self, subject: &str) -> Result<Arc<Schema>> {
-        Err(SchemaRegError::not_supported(format!(
-            "get_latest_schema not implemented in mock (subject: {subject})"
-        )))
-    }
-
-    async fn get_schema_by_version(
-        &self,
-        subject: &str,
-        version: SchemaVersion,
-    ) -> Result<Arc<Schema>> {
-        Err(SchemaRegError::not_supported(format!(
-            "get_schema_by_version not implemented (subject: {subject}, version: {version})"
-        )))
-    }
-
-    async fn register_schema(
-        &self,
-        _subject: &str,
-        schema: &str,
-        schema_type: SchemaType,
-        _references: &[SchemaReference],
-    ) -> Result<SchemaId> {
-        let mut next_id = self.inner.next_id.lock().unwrap();
-        let id = SchemaId::from(*next_id);
-        *next_id += 1;
-        self.inner
-            .schemas
-            .lock()
-            .unwrap()
-            .insert(id, Schema::new(id, schema_type, schema));
-        Ok(id)
-    }
-}
+use schemreg::testing::InMemoryRegistry;
 
 // ── Domain types ──────────────────────────────────────────────────────────
 
@@ -114,7 +42,7 @@ const ORDER_SCHEMA: &str = r#"{
 async fn main() -> anyhow::Result<()> {
     println!("=== schemreg JSON Schema round-trip example ===\n");
 
-    let registry = MockRegistry::new();
+    let registry = InMemoryRegistry::new();
 
     // ── 1. Build encoder ─────────────────────────────────────────────────
 
@@ -187,10 +115,10 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let key_schema_id =
         u32::from_be_bytes([key_framed[1], key_framed[2], key_framed[3], key_framed[4]]);
-    println!("\nKey encode:  schema_id={key_schema_id} (different subject from value)");
-    assert_ne!(
+    println!("\nKey encode:  schema_id={key_schema_id} (same schema, so the same id as the value)");
+    assert_eq!(
         schema_id, key_schema_id,
-        "key and value must have distinct schema IDs"
+        "a registry assigns one id per schema, not per subject"
     );
 
     println!("\nAll assertions passed. Done.");

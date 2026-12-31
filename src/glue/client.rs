@@ -322,6 +322,7 @@ impl GlueSchemaRegistryClient for AwsGlueSchemaRegistry {
 }
 
 /// Builder for [`AwsGlueSchemaRegistry`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct AwsGlueSchemaRegistryBuilder {
     client: aws_sdk_glue::Client,
     registry_name: String,

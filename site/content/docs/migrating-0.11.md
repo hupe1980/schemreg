@@ -2,7 +2,7 @@
 title = "Migrating to 0.11"
 description = "Upgrade path from schemreg 0.10 to 0.11: token callbacks return a typed TokenError, and Glue dynamic clients gain lookup_schema."
 in_search_index = false
-weight = 16
+weight = 18
 [extra]
 legacy = true
 +++

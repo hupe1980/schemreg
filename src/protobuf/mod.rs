@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! schemreg = { version = "0.12", features = ["protobuf"] }
+//! schemreg = { version = "0.13", features = ["protobuf"] }
 //! ```
 //!
 //! # Why this module exists
@@ -59,8 +59,13 @@
 //! let framed = encoder.encode(&order, "orders", EncodeTarget::Value, ()).await?;
 //!
 //! let decoder = ProtobufSchemaDecoder::new(registry);
-//! let decoded: Order = decoder.decode(framed)?;   // synchronous: no registry needed
+//! let decoded: Order = decoder.decode(framed).await?;
 //! ```
+
+#[cfg(feature = "protobuf-dynamic")]
+mod dynamic;
+#[cfg(feature = "protobuf-dynamic")]
+pub use dynamic::{DynamicProtobufDecoder, DynamicProtobufDecoderBuilder};
 
 use std::sync::Arc;
 
@@ -70,14 +75,16 @@ pub use {prost, prost_reflect};
 
 use bytes::Bytes;
 use prost::Message;
-use prost_reflect::MessageDescriptor;
+use prost_reflect::{DynamicMessage, MessageDescriptor};
 
 use crate::cache::DEFAULT_CACHE_CAPACITY;
 use crate::cache_inner::InMemoryCache;
+use crate::contract::{Direction, Records};
 use crate::error::{Result, SchemaRegError};
 use crate::resolver::{
-    ContractPolicy, Framing, SchemaResolution, resolve_schema_key, subject_resolution_cancelled,
+    ContractPolicy, Framing, SchemaResolution, resolve_subject_schema, subject_resolution_cancelled,
 };
+use crate::rules::CompiledRules;
 use crate::subject::SubjectNameStrategy;
 use crate::traits::SchemaRegistryClient;
 use crate::types::{EncodeTarget, SchemaId, SchemaKey, SchemaReference, SchemaType};
@@ -161,6 +168,7 @@ fn message_index_path_from(path: &[i32], full_name: &str) -> Result<Vec<u32>> {
 /// Cached subject-resolution entry.
 struct EncoderEntry {
     key: SchemaKey,
+    rules: CompiledRules,
 }
 
 /// Serialises a [`prost::Message`] to Confluent-framed Protobuf bytes.
@@ -176,8 +184,8 @@ pub struct ProtobufSchemaEncoder<C> {
     registry: C,
     schema_str: String,
     message_indexes: Vec<u32>,
-    /// Fully-qualified message name, used by the record-name subject strategies.
-    full_name: String,
+    /// The message type, whose name the record-name subject strategies use.
+    descriptor: MessageDescriptor,
     strategy: SubjectNameStrategy,
     references: Vec<SchemaReference>,
     resolution: SchemaResolution,
@@ -190,7 +198,7 @@ pub struct ProtobufSchemaEncoder<C> {
 impl<C> std::fmt::Debug for ProtobufSchemaEncoder<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtobufSchemaEncoder")
-            .field("full_name", &self.full_name)
+            .field("full_name", &self.descriptor.full_name())
             .field("message_indexes", &self.message_indexes)
             .field("strategy", &self.strategy)
             .field("resolution", &self.resolution)
@@ -251,7 +259,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
     async fn resolve_subject(&self, subject: &str) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get_or_fetch(subject.to_string(), || async {
-                let key = resolve_schema_key(
+                let resolved = resolve_subject_schema(
                     &self.registry,
                     self.resolution,
                     self.framing,
@@ -262,7 +270,13 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
                     &self.contract,
                 )
                 .await?;
-                Ok(Arc::new(EncoderEntry { key }))
+                resolved
+                    .rules
+                    .check_protobuf_types([self.descriptor.clone()])?;
+                Ok(Arc::new(EncoderEntry {
+                    key: resolved.key,
+                    rules: resolved.rules,
+                }))
             })
             .await
     }
@@ -270,29 +284,29 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
     /// The subject `topic` and `target` map to under the configured strategy.
     fn subject(&self, topic: &str, target: EncodeTarget) -> Result<String> {
         self.strategy
-            .subject_name(topic, Some(&self.full_name), target)
+            .subject_name(topic, Some(self.descriptor.full_name()), target)
     }
 
     /// The cached identifier for `subject`, without ever resolving it.
-    fn cached_key(&self, subject: String) -> Result<SchemaKey> {
+    fn cached_entry(&self, subject: String) -> Result<Arc<EncoderEntry>> {
         self.cache
             .get(&subject)
-            .map(|entry| entry.key)
             .ok_or_else(|| SchemaRegError::subject_not_prepared(subject))
     }
 
     fn frame<M: Message>(
         &self,
-        key: SchemaKey,
+        entry: &EncoderEntry,
         message: &M,
         target: EncodeTarget,
         headers: impl RecordHeaders,
     ) -> Result<Bytes> {
         let raw = message.encode_to_vec();
+        check_rules(&entry.rules, &self.descriptor, &raw)?;
         frame_record(
             target,
             self.placement,
-            key,
+            entry.key,
             Some(&self.message_indexes),
             raw,
             headers,
@@ -340,7 +354,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
     ) -> Result<Bytes> {
         check_headers(self.placement, &headers)?;
         let entry = self.resolve_subject(&self.subject(topic, target)?).await?;
-        self.frame(entry.key, message, target, headers)
+        self.frame(&entry, message, target, headers)
     }
 
     /// [`encode`](Self::encode), synchronously, from the subject cache only.
@@ -360,12 +374,13 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoder<C> {
         target: EncodeTarget,
         headers: impl RecordHeaders,
     ) -> Result<Bytes> {
-        let key = self.cached_key(self.subject(topic, target)?)?;
-        self.frame(key, message, target, headers)
+        let entry = self.cached_entry(self.subject(topic, target)?)?;
+        self.frame(&entry, message, target, headers)
     }
 }
 
 /// Builder for [`ProtobufSchemaEncoder`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct ProtobufSchemaEncoderBuilder<C> {
     registry: Option<C>,
     schema: Option<String>,
@@ -409,7 +424,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoderBuilder<C> {
             resolution: SchemaResolution::default(),
             framing: Framing::default(),
             placement: SchemaIdPlacement::Prefix,
-            contract: ContractPolicy::default(),
+            contract: ContractPolicy::for_records(Records::Protobuf),
             cache_capacity: DEFAULT_CACHE_CAPACITY,
         }
     }
@@ -434,16 +449,14 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoderBuilder<C> {
     /// Confluent Platform 8 introduced. Confluent's own header serializer
     /// always writes a GUID, so pair it with [`Framing::SchemaGuid`] for
     /// interoperability.
-    #[must_use]
     pub fn placement(mut self, placement: SchemaIdPlacement) -> Self {
         self.placement = placement;
         self
     }
 
     /// What to do with a schema whose data-contract rules apply on write
-    /// (default: [`RulePolicy::Refuse`](crate::RulePolicy::Refuse)). See
+    /// (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)). See
     /// [`contract`](crate::contract).
-    #[must_use]
     pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
         self.contract.rules = policy;
         self
@@ -451,11 +464,22 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoderBuilder<C> {
 
     /// A metadata property selecting the version under
     /// [`SchemaResolution::UseLatestWithMetadata`]; repeat for several.
-    #[must_use]
     pub fn latest_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.contract
             .latest_metadata
             .push((key.into(), value.into()));
+        self
+    }
+
+    /// How long [`SchemaResolution::UseLatestVersion`] and
+    /// [`UseLatestWithMetadata`](SchemaResolution::UseLatestWithMetadata) trust
+    /// their last lookup (default:
+    /// [`DEFAULT_LATEST_TTL`](crate::DEFAULT_LATEST_TTL), one minute). The
+    /// first `encode` or `prepare` after that asks the registry again, and
+    /// keeps the current version if it is unavailable. `Duration::MAX` never
+    /// asks again. The other modes ignore this setting.
+    pub fn latest_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.contract.latest_ttl = ttl;
         self
     }
 
@@ -526,6 +550,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoderBuilder<C> {
     /// descriptor.
     pub fn build(self) -> Result<ProtobufSchemaEncoder<C>> {
         self.contract.validate(self.resolution)?;
+        let refresh_age = self.contract.refresh_age(self.resolution);
         let registry = self
             .registry
             .ok_or_else(|| SchemaRegError::config("ProtobufSchemaEncoder: registry must be set"))?;
@@ -548,7 +573,7 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoderBuilder<C> {
             registry,
             schema_str,
             message_indexes,
-            full_name: descriptor.full_name().to_string(),
+            descriptor,
             strategy: self.strategy,
             references: self.references,
             resolution: self.resolution,
@@ -559,7 +584,8 @@ impl<C: SchemaRegistryClient> ProtobufSchemaEncoderBuilder<C> {
                 Some(self.cache_capacity.max(1)),
                 subject_resolution_cancelled,
             )
-            .named("protobuf.encoder.subject"),
+            .named("protobuf.encoder.subject")
+            .refresh_after(refresh_age),
         })
     }
 }
@@ -594,32 +620,88 @@ pub struct UnframedProtobuf {
 /// same file but not the first message of one file from the first of another.
 /// Where several files share a topic, check the schema too:
 /// [`schema_for`](Self::schema_for) returns the registered source.
+///
+/// # The writer schema
+///
+/// `prost` needs no schema to decode, but data-contract rules live on it. The
+/// first record naming a schema therefore fetches it, checks that it is
+/// Protobuf and refuses rules this crate cannot run; later records are served
+/// from the cache. [`RulePolicy::Ignore`](crate::RulePolicy::Ignore) skips all
+/// of that and never calls the registry.
 pub struct ProtobufSchemaDecoder<C> {
     registry: C,
     expected_indexes: Option<Vec<u32>>,
-    expected_name: Option<String>,
+    expected: Option<MessageDescriptor>,
+    rules: crate::RulePolicy,
+    /// The rules of every writer schema seen, already checked to be Protobuf.
+    schema_cache: InMemoryCache<SchemaKey, CompiledRules>,
+}
+
+/// Fetch the writer schema for `key` if a Protobuf decoder may read with it.
+async fn fetch_writer<C: SchemaRegistryClient>(
+    registry: &C,
+    key: SchemaKey,
+    rules: crate::RulePolicy,
+    records: Records,
+) -> Result<(Arc<crate::types::Schema>, CompiledRules)> {
+    let schema = registry.get_schema_by_key(key).await?;
+    let rules = rules
+        .prepare(&schema, None, Direction::Read, records)
+        .await?;
+    if schema.schema_type != SchemaType::Protobuf {
+        return Err(SchemaRegError::wire_format(format!(
+            "schema {key} is registered as {}, not Protobuf; this record \
+             belongs to another decoder",
+            schema.schema_type
+        )));
+    }
+    Ok((schema, rules))
+}
+
+/// Run `rules` on a serialised message of type `descriptor`.
+fn check_rules(rules: &CompiledRules, descriptor: &MessageDescriptor, raw: &[u8]) -> Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let message = DynamicMessage::decode(descriptor.clone(), raw).map_err(|e| {
+        SchemaRegError::wire_format(format!("Protobuf deserialization failed: {e}"))
+    })?;
+    rules.check_protobuf(&message)
+}
+
+fn protobuf_schema_lookup_cancelled(key: &SchemaKey) -> SchemaRegError {
+    SchemaRegError::invalid_state(format!(
+        "Protobuf schema lookup cancelled before completion for schema {key}"
+    ))
 }
 
 impl<C> std::fmt::Debug for ProtobufSchemaDecoder<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtobufSchemaDecoder")
             .field("expected_indexes", &self.expected_indexes)
-            .field("expected_name", &self.expected_name)
+            .field(
+                "expected",
+                &self.expected.as_ref().map(MessageDescriptor::full_name),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl<C: SchemaRegistryClient> ProtobufSchemaDecoder<C> {
-    /// A decoder that accepts any message type; the registry serves
-    /// [`schema_for`](Self::schema_for). Plain [`decode`](Self::decode) needs
-    /// no registry round-trip: the caller names the message type and the
-    /// framing is self-describing.
+    /// A decoder that accepts any message type and refuses unexecuted rules.
     pub fn new(registry: C) -> Self {
         Self {
             registry,
             expected_indexes: None,
-            expected_name: None,
+            expected: None,
+            rules: crate::RulePolicy::Enforce,
+            schema_cache: Self::cache(DEFAULT_CACHE_CAPACITY),
         }
+    }
+
+    fn cache(capacity: usize) -> InMemoryCache<SchemaKey, CompiledRules> {
+        InMemoryCache::new(Some(capacity.max(1)), protobuf_schema_lookup_cancelled)
+            .named("protobuf.decoder.schema")
     }
 
     /// Create a builder for `ProtobufSchemaDecoder`.
@@ -627,13 +709,71 @@ impl<C: SchemaRegistryClient> ProtobufSchemaDecoder<C> {
         ProtobufSchemaDecoderBuilder {
             registry: None,
             expected: None,
+            rules: crate::RulePolicy::Enforce,
+            cache_capacity: DEFAULT_CACHE_CAPACITY,
         }
+    }
+
+    /// Number of writer schemas currently cached.
+    pub fn cache_len(&self) -> usize {
+        self.schema_cache.len()
+    }
+
+    /// Hit, miss, eviction and fill counters of the writer-schema cache; see
+    /// [`CacheStats`](crate::CacheStats).
+    #[must_use]
+    pub fn stats(&self) -> crate::CacheStats {
+        self.schema_cache.stats()
+    }
+
+    /// Drop every cached writer schema.
+    pub fn clear_cache(&self) {
+        self.schema_cache.clear();
+    }
+
+    /// Fetch and check the writer schema for `key` now, so that
+    /// [`try_decode`](Self::try_decode) can decode records naming it.
+    ///
+    /// A no-op under [`RulePolicy::Ignore`](crate::RulePolicy::Ignore).
+    ///
+    /// # Errors
+    ///
+    /// The registry's error, a refused rule, or a schema that is not Protobuf.
+    #[tracing::instrument(name = "schemreg.prepare", level = "debug", skip_all, fields(schemreg.codec = "protobuf"))]
+    pub async fn prepare(&self, key: impl Into<SchemaKey>) -> Result<()> {
+        if self.rules == crate::RulePolicy::Enforce {
+            self.writer_rules(key.into()).await?;
+        }
+        Ok(())
+    }
+
+    /// The rules of the writer schema `key`, fetched once.
+    async fn writer_rules(&self, key: SchemaKey) -> Result<Arc<CompiledRules>> {
+        let records = match self.expected {
+            Some(_) => Records::Protobuf,
+            None => Records::UntypedProtobuf,
+        };
+        self.schema_cache
+            .get_or_fetch(key, || async move {
+                let (_, rules) = fetch_writer(&self.registry, key, self.rules, records).await?;
+                rules.check_protobuf_types(self.expected.clone())?;
+                Ok(Arc::new(rules))
+            })
+            .await
+    }
+
+    fn read<M: Message + Default>(&self, rules: &CompiledRules, payload: Bytes) -> Result<M> {
+        if let Some(expected) = &self.expected {
+            check_rules(rules, expected, &payload)?;
+        }
+        decode_message(payload)
     }
 
     /// Strip the framing and message-index without decoding.
     ///
     /// Useful for routing: inspect [`message_indexes`](UnframedProtobuf::message_indexes)
-    /// to decide which concrete type to decode into.
+    /// to decide which concrete type to decode into. This looks at the framing
+    /// only: no registry call, and no check of data-contract rules.
     ///
     /// # Errors
     ///
@@ -649,9 +789,9 @@ impl<C: SchemaRegistryClient> ProtobufSchemaDecoder<C> {
             return Err(SchemaRegError::wire_format(format!(
                 "Protobuf message-index {message_indexes:?} does not match the expected \
                  type{} with index {expected:?} — the payload is a different message type",
-                self.expected_name
-                    .as_deref()
-                    .map(|n| format!(" '{n}'"))
+                self.expected
+                    .as_ref()
+                    .map(|d| format!(" '{}'", d.full_name()))
                     .unwrap_or_default()
             )));
         }
@@ -667,19 +807,42 @@ impl<C: SchemaRegistryClient> ProtobufSchemaDecoder<C> {
     /// Decode a Protobuf record into `M` — prefix-framed bytes, or a
     /// [`WireRecord`] carrying a schema-id header.
     ///
-    /// Synchronous: the caller names the message type and the framing names
-    /// the path, so no registry round-trip is needed.
+    /// The first record naming a schema fetches it; see the type-level docs.
     ///
     /// # Errors
     ///
     /// Returns an error if the framing is invalid, the message-index does not
-    /// match a configured expected descriptor, or the payload is not a valid
+    /// match a configured expected descriptor, the writer schema cannot be
+    /// fetched or carries refused rules, or the payload is not a valid
     /// encoding of `M`.
-    pub fn decode<M: Message + Default>(&self, record: impl Into<WireRecord>) -> Result<M> {
+    pub async fn decode<M: Message + Default>(&self, record: impl Into<WireRecord>) -> Result<M> {
         let unframed = self.unframe(record)?;
-        M::decode(unframed.payload).map_err(|e| {
-            SchemaRegError::wire_format(format!("Protobuf deserialization failed: {e}"))
-        })
+        if self.rules == crate::RulePolicy::Ignore {
+            return decode_message(unframed.payload);
+        }
+        let rules = self.writer_rules(unframed.key).await?;
+        self.read(&rules, unframed.payload)
+    }
+
+    /// [`decode`](Self::decode), synchronously, from the schema cache only.
+    ///
+    /// Never calls the registry and never blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemaRegError::NotCached`] on a cold schema — [`prepare`](Self::prepare)
+    /// it, or fall back to [`decode`](Self::decode); otherwise as
+    /// [`decode`](Self::decode).
+    pub fn try_decode<M: Message + Default>(&self, record: impl Into<WireRecord>) -> Result<M> {
+        let unframed = self.unframe(record)?;
+        if self.rules == crate::RulePolicy::Ignore {
+            return decode_message(unframed.payload);
+        }
+        let rules = self
+            .schema_cache
+            .get(&unframed.key)
+            .ok_or_else(|| SchemaRegError::schema_not_cached(unframed.key))?;
+        self.read(&rules, unframed.payload)
     }
 
     /// Fetch the registered `.proto` source behind a framed message.
@@ -696,18 +859,25 @@ impl<C: SchemaRegistryClient> ProtobufSchemaDecoder<C> {
     }
 }
 
+fn decode_message<M: Message + Default>(payload: Bytes) -> Result<M> {
+    M::decode(payload)
+        .map_err(|e| SchemaRegError::wire_format(format!("Protobuf deserialization failed: {e}")))
+}
+
 // ── ProtobufSchemaDecoderBuilder ──────────────────────────────────────────
 
 /// Builder for [`ProtobufSchemaDecoder`]; only [`registry`](Self::registry) is
 /// required, and `ProtobufSchemaDecoder::new(registry)` takes every default.
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct ProtobufSchemaDecoderBuilder<C> {
     registry: Option<C>,
     expected: Option<MessageDescriptor>,
+    rules: crate::RulePolicy,
+    cache_capacity: usize,
 }
 
 impl<C: SchemaRegistryClient> ProtobufSchemaDecoderBuilder<C> {
     /// Set the registry client (required).
-    #[must_use]
     pub fn registry(mut self, registry: C) -> Self {
         self.registry = Some(registry);
         self
@@ -718,9 +888,25 @@ impl<C: SchemaRegistryClient> ProtobufSchemaDecoderBuilder<C> {
     /// Turns a silent mis-decode between messages of one `.proto` file into a
     /// loud [`SchemaRegError::WireFormat`]. The path does not identify the
     /// file; see [`ProtobufSchemaDecoder`].
-    #[must_use]
     pub fn expected_descriptor(mut self, descriptor: MessageDescriptor) -> Self {
         self.expected = Some(descriptor);
+        self
+    }
+
+    /// What to do with a writer schema whose data-contract rules apply on
+    /// read (default: [`RulePolicy::Enforce`](crate::RulePolicy::Enforce)).
+    ///
+    /// Under [`Ignore`](crate::RulePolicy::Ignore) the decoder never calls the
+    /// registry.
+    pub fn rule_policy(mut self, policy: crate::RulePolicy) -> Self {
+        self.rules = policy;
+        self
+    }
+
+    /// Bound the writer-schema cache (default: [`DEFAULT_CACHE_CAPACITY`]).
+    /// Values below 1 are clamped to 1.
+    pub fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = capacity;
         self
     }
 
@@ -734,17 +920,13 @@ impl<C: SchemaRegistryClient> ProtobufSchemaDecoderBuilder<C> {
         let registry = self
             .registry
             .ok_or_else(|| SchemaRegError::config("ProtobufSchemaDecoder: registry must be set"))?;
-        let (expected_indexes, expected_name) = match self.expected {
-            Some(d) => (
-                Some(message_index_path(&d)?),
-                Some(d.full_name().to_string()),
-            ),
-            None => (None, None),
-        };
+        let expected_indexes = self.expected.as_ref().map(message_index_path).transpose()?;
         Ok(ProtobufSchemaDecoder {
             registry,
             expected_indexes,
-            expected_name,
+            expected: self.expected,
+            rules: self.rules,
+            schema_cache: ProtobufSchemaDecoder::<C>::cache(self.cache_capacity),
         })
     }
 }

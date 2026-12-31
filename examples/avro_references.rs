@@ -15,16 +15,13 @@
 //! Run with:
 //!
 //! ```text
-//! cargo run --example avro_references --features avro
+//! cargo run --example avro_references --features avro,testing
 //! ```
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
+use schemreg::EncodeTarget;
 use schemreg::avro::{AvroSchemaDecoder, AvroSchemaEncoder};
-use schemreg::traits::SchemaRegistryClient;
-use schemreg::types::{Schema, SchemaId, SchemaReference, SchemaType, SchemaVersion};
-use schemreg::{EncodeTarget, Result, SchemaRegError};
+use schemreg::testing::InMemoryRegistry;
+use schemreg::types::{SchemaReference, SchemaType};
 use serde::{Deserialize, Serialize};
 
 // ── The schemas ───────────────────────────────────────────────────────────
@@ -93,122 +90,25 @@ struct OrderView {
     note: String,
 }
 
-// ── In-memory mock registry ───────────────────────────────────────────────
-
-/// Stores what a real registry stores: the schema text as written, plus the
-/// `references` list that says where the names in it are defined.
-#[derive(Clone, Default)]
-struct MockRegistry {
-    inner: Arc<Mutex<Inner>>,
-}
-
-#[derive(Default)]
-struct Inner {
-    next_id: u32,
-    by_subject: HashMap<String, Entry>,
-    by_id: HashMap<u32, Entry>,
-}
-
-#[derive(Clone)]
-struct Entry {
-    id: u32,
-    schema: String,
-    references: Vec<SchemaReference>,
-}
-
-impl MockRegistry {
-    /// Pre-register a schema the way a migration or a CI step would.
-    fn seed(&self, subject: &str, schema: &str, references: Vec<SchemaReference>) -> SchemaId {
-        let mut inner = self.inner.lock().expect("not poisoned");
-        inner.next_id += 1;
-        let entry = Entry {
-            id: inner.next_id,
-            schema: schema.to_string(),
-            references,
-        };
-        inner.by_subject.insert(subject.to_string(), entry.clone());
-        inner.by_id.insert(entry.id, entry.clone());
-        SchemaId::from(entry.id)
-    }
-
-    fn schema_of(entry: &Entry) -> Arc<Schema> {
-        Arc::new(
-            Schema::new(
-                SchemaId::from(entry.id),
-                SchemaType::Avro,
-                entry.schema.as_str(),
-            )
-            .with_references(entry.references.clone()),
-        )
-    }
-}
-
-impl SchemaRegistryClient for MockRegistry {
-    async fn get_schema_by_id(&self, id: SchemaId) -> Result<Arc<Schema>> {
-        let inner = self.inner.lock().expect("not poisoned");
-        inner
-            .by_id
-            .get(&id.as_u32())
-            .map(Self::schema_of)
-            .ok_or_else(|| SchemaRegError::invalid_state(format!("schema {id} not found")))
-    }
-
-    async fn get_schema_by_version(
-        &self,
-        subject: &str,
-        _version: SchemaVersion,
-    ) -> Result<Arc<Schema>> {
-        let inner = self.inner.lock().expect("not poisoned");
-        inner
-            .by_subject
-            .get(subject)
-            .map(Self::schema_of)
-            .ok_or_else(|| SchemaRegError::api(40401, format!("subject {subject} not found")))
-    }
-
-    async fn get_latest_schema(&self, subject: &str) -> Result<Arc<Schema>> {
-        self.get_schema_by_version(subject, SchemaVersion::new(1))
-            .await
-    }
-
-    async fn register_schema(
-        &self,
-        subject: &str,
-        schema: &str,
-        _: SchemaType,
-        references: &[SchemaReference],
-    ) -> Result<SchemaId> {
-        if let Some(entry) = self
-            .inner
-            .lock()
-            .expect("not poisoned")
-            .by_subject
-            .get(subject)
-        {
-            return Ok(SchemaId::from(entry.id));
-        }
-        Ok(self.seed(subject, schema, references.to_vec()))
-    }
-}
-
 // ── Main ──────────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let registry = MockRegistry::default();
-
     // The shared types live under their own subjects, as a migration would
     // leave them.
-    registry.seed("address-value", ADDRESS, Vec::new());
-    registry.seed(
-        "customer-value",
-        CUSTOMER,
-        vec![SchemaReference::new(
-            "com.example.Address",
-            "address-value",
-            1i32,
-        )],
-    );
+    let registry = InMemoryRegistry::builder()
+        .schema("address-value", ADDRESS, SchemaType::Avro)
+        .schema_with_references(
+            "customer-value",
+            CUSTOMER,
+            SchemaType::Avro,
+            vec![SchemaReference::new(
+                "com.example.Address",
+                "address-value",
+                1i32,
+            )],
+        )
+        .build();
 
     // ── Producer ──────────────────────────────────────────────────────────
     //

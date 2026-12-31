@@ -18,7 +18,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! schemreg = { version = "0.12", features = ["avro", "testing"] }
+//! schemreg = { version = "0.13", features = ["avro", "testing"] }
 //! ```
 //!
 //! ```rust
@@ -404,7 +404,6 @@ impl InMemoryRegistry {
     }
 
     /// A builder to preload schemas and choose the mode.
-    #[must_use]
     pub fn builder() -> InMemoryRegistryBuilder {
         InMemoryRegistryBuilder {
             schemas: Vec::new(),
@@ -828,6 +827,7 @@ struct Preload {
 
 /// Builder for [`InMemoryRegistry`].
 #[derive(Debug)]
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct InMemoryRegistryBuilder {
     schemas: Vec<Preload>,
     read_only: bool,
@@ -837,7 +837,6 @@ pub struct InMemoryRegistryBuilder {
 impl InMemoryRegistryBuilder {
     /// Preload `schema` under `subject` — the next version, as if registered.
     /// Preloading works in read-only mode and counts as no call.
-    #[must_use]
     pub fn schema(
         self,
         subject: impl Into<String>,
@@ -848,7 +847,6 @@ impl InMemoryRegistryBuilder {
     }
 
     /// [`schema`](Self::schema) with references to schemas preloaded before it.
-    #[must_use]
     pub fn schema_with_references(
         mut self,
         subject: impl Into<String>,
@@ -868,7 +866,6 @@ impl InMemoryRegistryBuilder {
     }
 
     /// [`schema`](Self::schema) with a data contract: metadata, rules, or both.
-    #[must_use]
     pub fn schema_with_contract(
         mut self,
         subject: impl Into<String>,
@@ -889,7 +886,6 @@ impl InMemoryRegistryBuilder {
     }
 
     /// Start in read-only mode (default: writable).
-    #[must_use]
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -897,7 +893,6 @@ impl InMemoryRegistryBuilder {
 
     /// Issue schema GUIDs (default: on). Off behaves like a registry older
     /// than Confluent Platform 8: GUID lookups are `NotSupported`.
-    #[must_use]
     pub fn guids(mut self, guids: bool) -> Self {
         self.guids = guids;
         self

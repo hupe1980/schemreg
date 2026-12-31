@@ -1,6 +1,6 @@
 [package]
 name        = "schemreg"
-version     = "0.12.0"
+version     = "0.13.0"
 edition     = "2024"
 rust-version = "1.94.1"
 authors     = ["hupe1980"]
@@ -13,6 +13,10 @@ readme      = "README.md"
 keywords    = ["kafka", "schema-registry", "confluent", "avro", "protobuf"]
 exclude     = ["/.github", "/conformance", "/site", "/fuzz"]
 categories  = ["encoding", "network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default          = []
@@ -34,6 +38,10 @@ avro             = ["dep:apache-avro", "serde-impls", "dep:serde_json"]
 glue             = ["dep:aws-sdk-glue", "dep:aws-config", "dep:flate2"]
 json             = ["dep:jsonschema", "serde-impls", "dep:serde_json"]
 protobuf         = ["dep:prost", "dep:prost-reflect"]
+# Compile registered .proto sources at run time (pure Rust, no protoc).
+protobuf-dynamic = ["protobuf", "dep:protox"]
+# Run CEL conditions from data contracts in the Avro, JSON and Protobuf codecs.
+cel              = ["dep:cel", "dep:regex"]
 # The in-memory `testing::InMemoryRegistry`, for your own tests.
 testing          = []
 apicurio         = [
@@ -88,11 +96,20 @@ base64       = { version = "0.23", optional = true }
 aws-config   = { version = "1", optional = true, default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-sdk-glue = { version = "1", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 flate2       = { version = "1", optional = true }
+
+# json feature
 jsonschema   = { version = "0.66", optional = true, default-features = false }
 
 # protobuf feature
 prost        = { version = "0.14", optional = true, default-features = false, features = ["std"] }
 prost-reflect = { version = "0.16", optional = true, default-features = false }
+protox       = { version = "0.10", optional = true, default-features = false }
+
+# cel feature. Without cel's `chrono` feature, which has no maintained backend
+# (RUSTSEC-2026-0543); rules on times are refused instead. `regex` compiles a
+# rule's patterns once instead of once per record.
+cel          = { version = "0.16.1", optional = true, default-features = false, features = ["regex"] }
+regex        = { version = "1.10.5", optional = true }
 
 [dev-dependencies]
 tokio        = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
@@ -108,21 +125,25 @@ criterion = { version = "0.8.2", features = ["async_tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
-[[bench]]
-name = "wire"
-harness = false
+[[example]]
+name = "first_record"
+required-features = ["avro", "testing"]
 
 [[example]]
 name = "avro_roundtrip"
-required-features = ["avro"]
+required-features = ["avro", "testing"]
 
 [[example]]
 name = "avro_references"
-required-features = ["avro"]
+required-features = ["avro", "testing"]
+
+[[example]]
+name = "data_contract_rules"
+required-features = ["avro", "cel", "testing"]
 
 [[example]]
 name = "json_roundtrip"
-required-features = ["json"]
+required-features = ["json", "testing"]
 
 [[example]]
 name = "glue_roundtrip"
@@ -130,26 +151,22 @@ required-features = ["glue"]
 
 [[example]]
 name = "apicurio_roundtrip"
-required-features = ["apicurio"]
+required-features = ["apicurio", "testing"]
 
 [[example]]
 name = "protobuf_roundtrip"
-required-features = ["protobuf"]
+required-features = ["protobuf", "testing"]
 
 [[example]]
 name = "confluent_encode_decode"
 
 [[example]]
 name = "schema_resolution"
-required-features = ["confluent"]
+required-features = ["confluent", "testing"]
 
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
-
-[[example]]
-name = "first_record"
-required-features = ["avro"]
+[[bench]]
+name = "wire"
+harness = false
 
 [[bench]]
 name = "codecs"

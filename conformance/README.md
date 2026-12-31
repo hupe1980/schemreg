@@ -61,3 +61,22 @@ election group and storage topic so it cannot lead the Confluent cluster.
 The Avro probes exercise registration, lookup of an earlier version, reads
 by ID, version and latest, missing subjects and GUID reads when returned.
 The Apicurio probes separate native content IDs, global IDs and ccompat v7.
+
+## Compare benchmark results
+
+Alternate the two checkouts on the same idle host. Keep the toolchain,
+features, benchmark code and CPU settings fixed. Save the raw Criterion
+directories under one target directory. For example, run the following for
+the first control and repeat with candidate1, control2, candidate2, control3
+and candidate3 as baseline names.
+
+```sh
+cargo bench --locked --features avro,json,protobuf --bench codecs -- \
+  'codec/1024/json/prepared' --save-baseline control1
+python3 conformance/compare_benchmarks.py target/criterion/codec_1024/json_prepared control candidate
+```
+
+Record the two revisions, lockfile digests, compiler and host with the raw
+captures. The script flags a review when all three candidate medians are at
+least 20% slower. Missing data fails the comparison. This local review
+threshold is independent of CI smoke checks.

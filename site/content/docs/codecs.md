@@ -82,12 +82,8 @@ and skip the round-trip through JSON.
 
 ### Schema references
 
-A schema that names a type defined in another subject is stored by the registry
-exactly as written, so it is **not** parseable on its own — the definition of
-`com.example.Address` lives elsewhere.
-
-Three schemas can be in that position, and they take their definitions from
-three different places:
+A schema that names a type from another subject cannot be parsed on its own. Its
+definitions come from:
 
 | Schema | Definitions come from |
 |---|---|
@@ -161,7 +157,8 @@ per-record checks. The encoder still compiles the local schema at build time.
 
 Decoders parse JSON without schema validation by default and deserialize
 straight into your type. `validate(true)` on the decoder builder checks each
-record against its writer schema first.
+record against its writer schema first. Either way the decoder reads each new
+writer schema once, for its [data-contract rules](@/docs/data-contracts.md).
 
 ### `$ref` across subjects
 
@@ -195,10 +192,9 @@ Protobuf needs one thing Avro and JSON Schema do not: the **message-index
 path**, identifying which message type inside the registered `.proto` was
 serialised.
 
-Getting it wrong is not a clean failure — the consumer slices the payload at the
-wrong offset and hands the runtime bytes that are *almost* a valid message. And
-the correct value changes whenever someone reorders messages in the `.proto`. So
-it is derived from the compiled descriptor rather than written by hand:
+A wrong path makes consumers decode the wrong type or offset, and the right one
+changes when someone reorders the `.proto`. The encoder therefore derives it from
+the compiled descriptor:
 
 ```rust,ignore
 use schemreg::{EncodeTarget, ProtobufSchemaDecoder, ProtobufSchemaEncoder};
@@ -228,7 +224,7 @@ let decoder = ProtobufSchemaDecoder::builder()
     .expected_descriptor(Order::default().descriptor())
     .build()?;
 
-let order: Order = decoder.decode(framed)?;   // synchronous; wrong path ⇒ WireFormat error
+let order: Order = decoder.decode(framed).await?;   // wrong path ⇒ WireFormat error
 ```
 
 The check compares message-index paths, which locate a message *within* its
@@ -238,6 +234,37 @@ of any file is `[0]`. When several files share a topic, compare
 
 For routing, `unframe` strips the header and reports the message-index path
 without decoding, so a dispatcher can pick the concrete type first.
+
+### How do I decode without generated types?
+
+Enable `protobuf-dynamic`. `DynamicProtobufDecoder` compiles the registered
+`.proto` and returns the message the record names as a `prost-reflect`
+`DynamicMessage`. It suits topic browsers, sinks and debugging tools:
+
+```rust,ignore
+use schemreg::DynamicProtobufDecoder;
+use schemreg::protobuf::prost_reflect::ReflectMessage;
+
+let decoder = DynamicProtobufDecoder::new(cached);
+let message = decoder.decode(record).await?;
+println!("{}: {message}", message.descriptor().full_name());
+```
+
+Imports resolve in this order, transitively:
+
+1. the schema's registry references, by `name`;
+2. files you supply with `.dependencies([("shop/money.proto", SOURCE)])`;
+3. the bundled `google/protobuf/*.proto`.
+
+A missing import is an error that names the file. Nothing is read from disk or
+downloaded. Each schema is compiled once and cached. Where the types are known
+at build time, `ProtobufSchemaDecoder` is faster and typed.
+
+To produce such a message, ask the decoder for its type with
+`message_descriptor(key, "shop.Order")`. Fill a `DynamicMessage` of that type
+and pass the same descriptor to `ProtobufSchemaEncoder`. The
+[API reference](https://docs.rs/schemreg/latest/schemreg/protobuf/struct.DynamicProtobufDecoder.html#method.message_descriptor)
+has the complete code.
 
 ## How large are the codec caches?
 
@@ -252,6 +279,5 @@ JsonSchemaDecoder::builder().registry(registry).cache_capacity(4096).build()?;
 AvroSchemaEncoder::builder().cache_capacity(64) /* … */.build()?;
 ```
 
-Thirty-two consumers hitting a cold schema ID compile it once, not thirty-two
-times. See [Caching](@/docs/caching.md) for the guarantees these share with the
+Concurrent consumers of a cold schema ID compile it once. See [Caching](@/docs/caching.md) for the guarantees these share with the
 registry cache.

@@ -1,7 +1,7 @@
 +++
 title = "Schema registry cache metrics and tracing"
 description = "Read schemreg's cache hits, misses and evictions with stats(), export them to any metrics library, and trace cache fills and registry requests."
-weight = 8
+weight = 11
 +++
 
 schemreg depends on no metrics library. Every bounded cache counts what it
@@ -17,7 +17,9 @@ one relaxed atomic increment.
 | `CachedGlueSchemaRegistry` | `stats()` | Glue schema versions |
 | Every encoder | `stats()` | Resolved subjects |
 | `AvroSchemaDecoder` | `stats()` | Parsed writer schemas |
-| `JsonSchemaDecoder` | `stats()` | Compiled validators |
+| `JsonSchemaDecoder` | `stats()` | Checked writer schemas and their validators |
+| `ProtobufSchemaDecoder` | `stats()` | Checked writer schemas |
+| `DynamicProtobufDecoder` | `stats()` | Compiled writer schemas |
 
 Each call returns a [`CacheStats`] snapshot:
 
@@ -74,12 +76,14 @@ All spans are at `DEBUG`, so they cost nothing unless a subscriber enables them.
 | `schemreg.cache.fill` | `schemreg.cache`, `schemreg.outcome` | A cache miss fetches from the backend |
 | `schemreg.registry.request` | `http.request.method`, `schemreg.attempt`, `http.response.status_code`, `schemreg.outcome` | One logical registry call, retries included |
 | `schemreg.retry` (`WARN` event) | `status` or `error`, `attempt`, `delay_ms` | Before each retry |
+| `schemreg.failover` (`WARN` event) | `endpoint` | A request moves to the next endpoint |
 
 `schemreg.outcome` is `ok`, `retryable_error` or `permanent_error`. The
 `schemreg.cache` field names the cache: `registry.id`, `registry.guid`,
 `token`, `glue.schema`, `avro.encoder.subject`, `avro.decoder.schema`,
-`json.encoder.subject`, `json.decoder.validator`, `protobuf.encoder.subject`
-or `confluent.encoder.subject`.
+`json.encoder.subject`, `json.decoder.validator`, `protobuf.encoder.subject`,
+`protobuf.decoder.schema`, `protobuf.dynamic.schema` or
+`confluent.encoder.subject`.
 
 Spans and events carry no schema text, payloads or credentials. Subjects
 appear in the `DEBUG` cache-miss event, as the cache key, and URLs in retry

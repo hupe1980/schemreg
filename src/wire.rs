@@ -640,7 +640,7 @@ pub fn decode_schema_id_header(value: &[u8]) -> Result<(SchemaKey, Option<Vec<u3
 /// [`WireRecord::from_headers`] reads the same type on the consumer side.
 ///
 /// Implemented for the header lists Kafka clients use —
-/// `Vec<(String, Option<Bytes>)>` (krafka's `Headers`), `Vec<(String, Bytes)>`,
+/// `Vec<(String, Option<Bytes>)>`, `Vec<(String, Bytes)>`,
 /// `Vec<(String, Vec<u8>)>` — for `&mut` of any implementation, and for `()`,
 /// which stands for "this record has no headers": fine with prefix placement,
 /// an error with header placement, which would have nowhere to put the

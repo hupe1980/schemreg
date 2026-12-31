@@ -1,10 +1,7 @@
 //! HTTP transport behaviour, driven against a real local server.
 //!
-//! Everything here was previously verified by reading the code only — the retry
-//! count, the back-off schedule, `Retry-After` honouring, the streaming body
-//! cut-off, the request-size cap, and the redirect limit. Those paths run in
-//! production on every registry hiccup, so a regression in one of them is
-//! invisible until an incident.
+//! Covers the retry count, the back-off schedule, `Retry-After` honouring, the
+//! streaming body cut-off, the request-size cap, and the redirect limit.
 //!
 //! `wiremock` gives an in-process HTTP server whose request log can be
 //! asserted, so "how many requests did we actually make, and how long did we
